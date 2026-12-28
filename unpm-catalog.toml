@@ -1,0 +1,46 @@
+schema = 1
+id = "un-motion"
+name = "U.N. Motion"
+homepage = "https://usagi.github.io/un-motion/"
+
+[summary]
+ja = "顔・頭部・腕・マイク口形を低遅延で捉えてアバターへ届けるモーションキャプチャー"
+en = "Low-latency face, head, arm, and mic lip-sync motion capture for VTuber avatars."
+
+[description]
+ja = "Webカメラ・iPhone（iFacialMocap）・VMC・マイク入力に対応し、MediaPipe のモデルによる姿勢・表情推定や音声口形推定を行います。UNLink（UNMF 2）・VMC/UDP・VRChat OSC へ同時出力でき、U.N. Avatar や U.N. Connect と連携します。UNUIT ネイティブ UI・日英切替・UNArtDesign テーマ（金環蝕 / 白夜 / 月蝕）に対応しています。"
+en = "Capture face, head, arms, and microphone lip-sync from webcams, iFacialMocap, VMC, or audio inputs using MediaPipe models. Stream simultaneously over UNLink (UNMF 2), VMC/UDP, and VRChat OSC to U.N. Avatar and U.N. Connect. Features a native UNUIT interface, bilingual UI, and UNArtDesign themes (Annular Eclipse / Midnight Sun / Lunar Eclipse)."
+
+[platform.windows-x86_64]
+package-schema = 2
+directory = "UNMotion"
+executable = "un-motion.exe"
+files = [
+  "un-motion.exe",
+  "un-motion-capturer.exe",
+  "LICENSE",
+  "README.md",
+  "manual.ja.md",
+  "manual.en.md",
+  "manual-home.png",
+  "manual-sources.png",
+  "THIRD_PARTY_NOTICES.md",
+]
+
+[[media]]
+role = "icon"
+path = "assets/brand/un-motion-artwork-supervisor.png"
+sha256 = "90c9c8e33a59490bd54480642741c701e418c96e8b27e8447cf435f37c523b33"
+credit = "Copyright (c) USAGI.NETWORK / U.N. Motion Contributors"
+license = "U.N. Motion permits UNPM to retrieve, cache and display scaled copies and the official USAGI.NETWORK website to reproduce and scale this image."
+usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
+alt = { ja = "U.N. Motion アイコン", en = "U.N. Motion icon" }
+
+[[media]]
+role = "screenshot"
+path = "docs/images/manual-home.png"
+sha256 = "b0f84c3fb3f9e6fa5ee79062e96e66d9bce390e98ff8d29ddb6e72026fb3c65c"
+credit = "Copyright (c) USAGI.NETWORK / U.N. Motion Contributors"
+license = "U.N. Motion permits UNPM to retrieve, cache and display scaled copies and the official USAGI.NETWORK website to reproduce and scale this image."
+usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
+alt = { ja = "とらえた動きが、うさぎ座として夜空に描かれる U.N. Motion の画面", en = "U.N. Motion drawing captured movement as a rabbit constellation" }
