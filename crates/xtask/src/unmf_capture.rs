@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use un_motion_frame::UNMotionFrame;
-use un_motion_frame_zenoh::{Subscriber, TopicMode, ZenohSubscriberBackend, ZenohTopicStrategy};
+use un_motion_frame_zenoh::{Subscriber, TopicMode, ZenohSubscriberBackend, ZenohTopicStrategy, local};
 
 use super::absolutize;
 
@@ -19,11 +19,17 @@ struct Args {
 	output: PathBuf,
 }
 
+/// 同じ PC の送り手とつながる。外へ向けた受信口は開かない。
+pub(super) fn open_receiver() -> Result<ZenohSubscriberBackend> {
+	let opened = local::open(local::Role::Receiver, None).context("UNMF/Z Zenoh open failed")?;
+	Ok(ZenohSubscriberBackend::from_session(opened.session))
+}
+
 pub(super) fn run(repo: &Path, raw_args: Vec<OsString>) -> Result<()> {
 	let args = parse_args(raw_args)?;
 	let strategy = ZenohTopicStrategy::new(args.base_key_expr.clone(), args.topic_mode);
 	let subscribe_key_expr = strategy.subscribe_key_expr();
-	let mut backend = ZenohSubscriberBackend::open_default().context("UNMF/Z capture Zenoh open failed")?;
+	let mut backend = open_receiver()?;
 	let subscriber =
 		Subscriber::declare(&mut backend, strategy).with_context(|| format!("UNMF/Z capture subscribe failed on {subscribe_key_expr}"))?;
 	let started = Instant::now();

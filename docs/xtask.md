@@ -10,39 +10,29 @@ product binary ではないが repository 内で再現したい script、実験�
 - docs では `cargo xtask <command>` を標準導線にします。
 - PowerShell script を公式導線として増やしません。
 - third-party source checkout や生成 native binary は、明示的な配布判断がない限り repository に入れません。
-- Native MediaPipe 関連の fetch / build / probe orchestration は `xtask` に置けますが、checkout、model、Bazelisk、DLL は ignored local artifact のままにします。
-
-`build`・通常の `make-release-package`・frontendを省略しない `verify` は `VITE_UN_DESIGN_PREVIEW=0` でSupervisorの通常UIを生成します。`frontend build` は比較用も扱う開発経路です。`build --release` が成功すると、Core・Capturer・SupervisorのSHA-256を `target/release/un-motion-build.json` に記録します。`make-release-package` は `--skip-build` の有無にかかわらず、元EXEと梱包用コピーを記録と照合します。記録がない旧ビルドや、記録後にEXEを差し替えた場合は `cargo xtask build --release` から作り直してください。記録は機能検証や最新ソースとの一致を証明するものではありません。通常のリリースビルドでは、固定の配布元と出力先が食い違わないよう `TAURI_CONFIG`、`CARGO_TARGET_DIR`、`CARGO_BUILD_TARGET` の指定を受け付けません。
 
 ## command 一覧
 
 ```sh
 cargo xtask verify
-cargo xtask verify --skip-frontend
 cargo xtask build
 cargo xtask build --release
 cargo xtask fmt
 cargo xtask check
 cargo xtask test
-cargo xtask frontend build
-cargo xtask desktop dev
 cargo xtask core smoke
 cargo xtask core lifecycle-smoke
 cargo xtask core vmc-smoke
 cargo xtask core vmc-mirror-smoke
 cargo xtask core external-vmc-smoke --listen 127.0.0.1:39550 --target 127.0.0.1:39551 --observe 127.0.0.1:39571 --label warudo-to-vseeface
 cargo xtask core external-ifacialmocap-smoke --listen 192.0.2.20:49983 --target 127.0.0.1:39551 --observe 127.0.0.1:39571 --label ifacialmocap-to-vseeface
-cargo xtask make-release-package
-cargo xtask make-release-package --version 1.2.3.beta-1
-cargo xtask make-release-package --version 1.2.3.beta-1 --skip-build --keep-staging
+cargo xtask make-unpm-package --manager-zip <UNPM の ZIP> --version 1.2.3
 cargo xtask license-report
 cargo xtask research penn-action prepare
 cargo xtask research penn-action summary
 cargo xtask research penn-action desktop-config --sequence 0001
 cargo xtask research ffmpeg prepare
 cargo xtask image resize --input input.png --output output.png --width 320 --height 240
-cargo xtask mediapipe build-native
-cargo xtask mediapipe native-probe -- --image image.png
 cargo xtask mediapipe pose-fixtures
 cargo xtask mediapipe pose-fixtures --head-diagnostics
 cargo xtask vmc capture-frame --addr 127.0.0.1:39551 --collect-ms 25 --label waidayo-vmc
@@ -52,44 +42,22 @@ cargo xtask vmc stability-summary --dir target/vmc-captures/runs/stability --out
 
 ## verify
 
-`verify` は frontend と Rust check を意図的に直列実行します。1 つの検証結果が欲しい時に、frontend build、Tauri asset generation、Rust workspace check を手動で並列実行しません。
+`verify` は、書式の検査とワークスペース全体の試験を順に実行します。
 
 ## build
 
-`build` は Supervisor frontend を build してから、`un-motion-core`、`un-motion-capturer`、`un-motion-supervisor` を同じ Cargo profile で build します。`--release` を付けると release profile を使います。
-
-## release package
-
-常用の `target/release` を更新せずに候補を作る場合は、`cargo xtask make-release-package --target-dir target/public-candidate --output-dir target/candidate-packages --version 1.3.0.rc-1` を使います。Core・Capturer・Supervisorのビルド先、通常UIの照合記録、梱包元、作業用フォルダーが同じ指定先に揃います。先にビルドする場合も `cargo xtask build --release --target-dir target/public-candidate` を使い、梱包時には同じ `--target-dir` と `--skip-build` を指定してください。既定の出力先は従来どおりです。Supervisorのfrontend生成先は共通のため、別候補との同時ビルドは行わないでください。
-
-`make-release-package` は zip artifact を ignored path の `release-packages/` に書きます。portable package は一度 `target/release/package/` に stage してから zip 化します。
-
-`--version` を省略した場合は `apps/un-motion-supervisor/package.json` を使います。`--skip-build` は build 済み artifact を package する場合に使い、`--keep-staging` は stage tree を確認したい時に使います。
-
-zip には Supervisor client、README、license、third-party notices、`LICENSES/`、dependency license report、config example、Native MediaPipe DLL、MediaPipe task model、Windows 用 `Start UN Motion Supervisor.bat` launcher、小さな package manifest が含まれます。launcher は Supervisor client を起動します。
-
-Native runtime file は `un-motion-supervisor.exe` と同じ package root に置きます。`opencv_world3410.dll` が入る release では、OpenCV 3.4.10 の license / notice も配布物に含めます。
-
-- `un-motion-mediapipe.dll`
-- `opencv_world3410.dll`
-- `models/*.task`
+`build` は `un-motion-core`、`un-motion-capturer`、`un-motion` を同じ設定で作ります。`--release` で最適化し、`--target-dir` で出力先を変えます。常用の `target/release` を更新しない場合は `--target-dir target/review` を使います。
 
 ## license report
 
-`license-report` は `Cargo.lock` / `cargo metadata` と `apps/un-motion-supervisor/package-lock.json` から `THIRD_PARTY_DEPENDENCIES.md` を生成します。
+`license-report` は `Cargo.lock` / `cargo metadata` から `THIRD_PARTY_DEPENDENCIES.md` を生成します。
 
 ```sh
 cargo xtask license-report
 cargo xtask license-report --output target/license-report/THIRD_PARTY_DEPENDENCIES.md
 ```
 
-`make-release-package` は同じ report を package root に自動生成して同梱します。この report は配布前 review 用の一覧であり、法的判断そのものではありません。
-
-## MediaPipe native
-
-`mediapipe build-native` は `native/mediapipe/mediapipe-pin.toml` を読みます。MediaPipe source、model file、Bazelisk、Python shim、生成 DLL / import library は ignored local path に置きます。
-
-tracked source of truth は U.N. Motion bridge、pin file、Rust ABI / loader、xtask orchestration です。
+この report は配布前 review 用の一覧であり、法的判断そのものではありません。
 
 ## core smoke
 
@@ -150,4 +118,18 @@ cargo xtask unmf stability --key un-motion/frame --duration-ms 5000 --output tar
 
 `research penn-action prepare` は Penn Action を `target/research/penn-action` に download / extract し、`manifest.json` を書き、repeatable file-video filter evaluation 用に小さい subset を 320px 幅 mp4 へ変換します。詳細は [research-video-sources.md](research-video-sources.md)。
 
-`research ffmpeg prepare` は研究用 media conversion の開発者向け補助です。release build に FFmpeg は同梱しません。通常の file-video user は Supervisor Settings で自分の `ffmpeg(.exe)` path を指定します。
+`research ffmpeg prepare` は研究用 media conversion の開発者向け補助です。release build に FFmpeg は同梱しません。通常は、アプリの「設定」で自分の `ffmpeg.exe` を選びます。
+
+## 配布物を作る
+
+配布する ZIP は `make-unpm-package` で作ります。取得や公開は行いません。
+
+```sh
+cargo xtask make-unpm-package --manager-zip <un-packagemanager-2.10.0-windows-x86_64.zip> --version <version>
+```
+
+- 必要な物：公式の UNPM 2.10.0 の Windows 版 ZIP、`extrude-licenses` 2.1.0 以上
+- 中身は `unpm-catalog.toml` の一覧と一致しなければ失敗します。画像を変えた時は `sha256` も直します。
+- U.N. Motion の実行ファイルは、Visual C++ の部品を中に含みます。別に入れる必要があれば失敗します。
+- 作った人のフォルダー名が実行ファイルや文書に残っていれば失敗します。
+- 同じ版のタグがあれば失敗します。手元の試作には `--rehearsal` を付けます。出力先は `target/review/unpm-dist` です。

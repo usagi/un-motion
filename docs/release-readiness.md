@@ -5,26 +5,25 @@
 ## プロダクト境界
 
 - 対象 OS: Windows 10/11 x86_64。
-- 主 runtime: `un-motion-supervisor` が `un-motion-capturer` を起動する構成。
+- 主 runtime: `un-motion`（アプリの窓）が `un-motion-capturer` を起動する構成。
 - 正式経路:
 
 ```text
-Input -> Engine(MediaPipe Native + post-process) -> UNMotionFrame -> Modifier -> Output(UNMF/Z, VMC/UDP, VRC (VRCFT) / OSC)
+Input -> Engine(認識 + post-process) -> UNMotionFrame -> Modifier -> Output(UNLink (UNMF 2), VMC/UDP, VRC (VRCFT) / OSC)
 ```
 
 - `UNMotionFrame` が内部 frame 契約。
-- `UNMF/Z`、`VMC/UDP`、`VRC (VRCFT) / OSC` は、同じ Modifier 適用後 frame から出る output transport。
+- `UNLink (UNMF 2)`、`VMC/UDP`、`VRC (VRCFT) / OSC` は、同じ Modifier 適用後 frame から出る output transport。
 - `VRC (VRCFT) / OSC` は issue-4 / v1.1.0 では Face output のみを完了条件とする。姿勢や tracker は対象外。
 - Output が MediaPipe raw output や post-process 専用データを直接読む経路は v1 対象外。
 
 ## v1 既定値
 
 - Webcam backend: Windows では DirectShow (`ccap-rs`) を実用上の既定にする。
-- MediaFoundation (`nokhwa`) は機器一覧・対応形式の確認まで。映像取得からMediaPipeへの接続は未実装で、カメラ入力の代替としては使えない。既存設定と情報確認の入口は保持し、UIにも未対応と明示する。Windowsのカメラ入力はDirectShowを使う。
-- MediaPipe Native delegate: XNNPACK が既定、CPU は fallback。
-- MediaPipe Native GPU delegate: Windows v1 では未対応。Supervisor UI に出さない。
+- MediaFoundation のカメラ入力はない。保存済みの設定に残っている時は、始めずに DirectShow を使うよう知らせる。
+- 認識: Rust の 1 方式だけ（[詳細](recognition-engine.md)）。顔と両手は同時に計算する。GPU は使わない。
 - 新規 profile の Filter 既定: Head / Face / Hands / Arms / Torso は on、Legs / Feet は off。
-- 新規 profile の Output 既定: UNMF/Z は on、VMC/UDP と VRC (VRCFT) / OSC は off。
+- 新規 profile の Output 既定: UNLink (UNMF 2) は on、VMC/UDP と VRC (VRCFT) / OSC は off。
 - Smoothing 既定: 弱い One Euro は on、弱い EMA は設定を持つが off。
 
 ## リリース前チェック
@@ -35,11 +34,10 @@ Input -> Engine(MediaPipe Native + post-process) -> UNMotionFrame -> Modifier ->
 cargo xtask verify
 ```
 
-Native MediaPipe を含む package readiness では、native build artifact と model が揃っていることも確認する。
+配布物を作る。モデルは実行ファイルに入っている。
 
 ```sh
-cargo xtask mediapipe build-native --skip-fetch
-cargo xtask make-release-package --version <version>
+cargo xtask make-unpm-package --manager-zip <UNPM の ZIP> --version <version>
 ```
 
 配布物の license readiness も確認する。
@@ -48,10 +46,8 @@ cargo xtask make-release-package --version <version>
 cargo xtask license-report
 ```
 
-- `THIRD_PARTY_NOTICES.md` と `LICENSES/` が package に含まれている。
-- package root に `THIRD_PARTY_DEPENDENCIES.md` が生成され、同梱されている。
-- `models/*.task` を同梱する場合、MediaPipe / Apache-2.0 notice が含まれている。
-- `opencv_world3410.dll` を同梱する場合、OpenCV 3.4.10 / BSD-3-Clause notice が含まれている。
+- package の `THIRD_PARTY_NOTICES.md` に、`LICENSES/` の条文と依存先の一覧がまとめて含まれている。
+- MediaPipe のモデルの Apache-2.0 notice が含まれている。
 - `third_party/ccap-rs` を source distribution に含める場合、ccap-rs / MIT notice が含まれている。
 - `THIRD_PARTY_DEPENDENCIES.md` で `UNKNOWN` や強い copyleft がないか release 前に再確認する。
 
@@ -59,8 +55,8 @@ cargo xtask license-report
 
 - Input FPS が選択した camera setting に近い。
 - camera と CPU が許す状況で Engine FPS が 30 または 60 に固定されていない。
-- UNMF/Z output FPS が Engine または明示した Output FPS limit に追従する。
-- VMC/UDP を有効化した場合、UNMF/Z と同じ Modifier 適用後 body subset が届く。
+- UNLink (UNMF 2) output FPS が Engine または明示した Output FPS limit に追従する。
+- VMC/UDP を有効化した場合、UNLink (UNMF 2) と同じ Modifier 適用後 body subset が届く。
 
 ## v1 以降へ送るもの
 
@@ -68,4 +64,147 @@ cargo xtask license-report
 - DWT image prefiltering、adaptive Kalman、学習型 landmark stabilizer。
 - 下半身の walking / root reconstruction。
 - Windows MediaFoundation capture を DirectShow の release-quality replacement として仕上げる作業。
-- Windows MediaPipe GPU delegate support。
+- 認識での GPU の利用。
+
+## 2026年12月17日 併用性能・次回更新前の確認
+
+この節の値は、2.0.0 で廃止した C++ 版で測った。
+
+- [ ] OBS・ゲーム・VACなし、実運用のCapturer 2個合計でUNM単独 8.624、UNA 2体併用 8.906 CPU秒/秒（各約8秒）。同時にUNA管理画面の遅延も悪化した。短時間の関連で因果は未確定。
+- [ ] 640×480、入力90 fps、Holistic、XNNPACK 4スレッドの条件を維持し、推定上限なし・60・45・30 fpsを比較する。mediaPipeNumThreads は native/mediapipe/un-motion-mediapipe-backend.cc の configure_base_options でXNNPACKに渡す値で、プロセス全体の上限ではない。
+- [ ] UNM単独とUNA併用の両方で取得・推定・送信fps、CPU秒/秒、追従遅延P95、頭・腕の途絶復帰、UNAの描画待ちと入力応答を測る。配信中に片方のカメラ追跡だけを10秒停止した際はガタつきが残った。下記のUNM全体の終了とは区別する。
+
+### ゲーム操作の受入条件
+
+12月17日 22:43 JST、Arknightsでクリックは効くがカーソルがガタついた。Capturer別の5秒平均は8.18と0.07 CPU秒/秒、直後のOBS描画遅延は0/252フレーム。22:44:22にUNMのみ通常終了し、本人がガタつきの消失を確認した。終了後のゲーム前面状態は記録がなく、一巡のみ。UNM稼働との関連は強いが、原因となる処理は未特定。
+
+- [ ] Arknightsは同一PID、OBSは本編4K・配信録画なし。VAC配信モード、約5秒間隔の obs:game_frame とUNAの2体を維持する。UNMの2系統稼働 → UNMのみ通常終了 → 同構成で再起動の各区間で、ゲームの前面・フォーカスと画面取得の継続を確認する。
+- [ ] 同じ画面で同じカーソル移動とクリックを繰り返し、各区間の本人の体感を記録する。初回・再起動後ともUNM停止時と比べてガタつきが増えず、クリックも正常なら合格。前面状態や体感が未確認なら判定を保留する。Capturer別CPU、UNAのFPS・描画待ち、OBS描画遅延も併記し、数値だけで合格にしない。
+- [ ] 配信時の完全なクリック不能は今回未再現。別件として追跡し、ガタつきの解消をもって修正済みとしない。
+
+### 取得停止と推定負荷の切り分け（開発版）
+
+Global Shutter Camera、640×480 RGB24、要求90 fps。最適化版の単体試験内で計測。CPUは GetProcessTimes のカーネル＋ユーザー時間を経過秒で割ったもの。実配信の全プロセスやUSB割り込みの総量は含まない。
+
+| カメラ取得のみ、各3回 | 取得fps | 取得中CPU秒/秒 | 終了後2秒のCPU秒/秒 | 各回の先頭連番 | 2回目以降の再開 |
+|---|---:|---:|---:|---|---:|
+| 変更前 | 88.1–88.9 | 0.375–0.395 | 0.219–0.234 | 0, 266, 534 | 1–2 ms |
+| 変更後 | 88.1 | 0.208–0.249 | 0.000 | 0, 0, 0 | 1602–1627 ms |
+
+旧版はバックエンド破棄時に稼働中のProviderをプロセス内に保管。停止とプロセス終了の差があった。現在は所有元の破棄で停止・解放（267–271 ms）。毎フレームのDirectShow列挙も廃止し、同一選択中は同じ機器に固定。機器の選び直しは停止→再開。取得中の差は両変更込み。キャッシュは今回の更新より前から存在し、今回だけ悪化した原因とは断定しない。
+
+| 実カメラ＋Holistic（各4秒） | 取得fps | 結果fps | CPU秒/秒 | 取得後から結果回収までのP95 |
+|---|---:|---:|---:|---:|
+| 4スレッド・上限なし（前後2回） | 88.2 | 79.5–82.2 | 8.57–8.76 | 48.8–49.0 ms |
+| 4スレッド・60（2回） | 88.2 | 60.0 | 6.58–6.65 | 45.1–45.6 ms |
+| 4スレッド・45 | 88.4 | 44.8 | 4.72 | 33.1 ms |
+| 4スレッド・30 | 88.5 | 30.0 | 3.36 | 33.4 ms |
+| 2スレッド・60 | 88.5 | 60.0 | 5.07 | 48.7 ms |
+| 2スレッド・45 | 88.4 | 44.8 | 3.91 | 48.6 ms |
+
+ライブ入力は区間ごとに異なる。別途同一355枚のメモリ内再生でも4スレッドで無制限6.71/8.00、60で3.96、45で3.00、30で2.60 CPU秒/秒。再生は末尾120 msの待機込み。いずれも送信・描画・露光からの遅延やカーソル体感は測っていない。推定上限の指定は試験内のみ。配信比較は4スレッド45と2スレッド60を優先。カメラ取得だけ、追跡のみ停止、UNM終了も区別する。
+
+再現は un-motion-core の release --lib で対象名を指定し --ignored --nocapture。UNM_PROBE_CAMERA に機器名、UNM_PROBE_FPS=90、UNM_PROBE_SECONDS=4。camera_stop_restart は停止再開、camera_inference_comparison は UNM_PROBE_BUDGET=1 で同一素材、代わりに UNM_PROBE_LIVE=1 で実入力。単独条件は UNM_PROBE_LIVE_CAP と UN_MOTION_MEDIAPIPE_NUM_THREADS をプロセス内で指定する。MediaPipe DLLと models は既存資産を参照。
+
+
+### 2026-12-18 カーソル体感と取得・推定の分離
+
+修正後の un-motion-core 最適化版で本人が同じ小窓から各区間を評価。Global Shutter Camera 640×480、要求90 fps、Holistic・XNNPACK 4。OBSは既に起動中。UNM Supervisor・第2入力・配信出力は試験に含めず、同一の試験プロセスで取得、推定、停止を実行した。数値は各区間の平均。CPUは当該プロセスのみ。
+
+| 区間 | 秒 | 取得fps | 結果fps | CPU秒/秒 | 体感 |
+|---|---:|---:|---:|---:|---|
+| 起動前 | 10.09 | — | — | — | 少しガタつく |
+| 取得のみ | 6.80 | 88.18 | — | 0.241 | 少しガタつく |
+| 推定上限なし | 5.61 | 88.28 | 87.57 | 7.716 | 強くガタつく |
+| 推定上限45 | 4.44 | 88.27 | 44.80 | 3.715 | 強くガタつく |
+| 追跡停止・プロセス常駐 | 8.30 | — | — | 0.000 | 少しガタつく |
+| 試験プロセス終了後 | 5.80 | — | — | — | 少しガタつく |
+
+取得単独では増悪せず、推定・後処理を加えると増悪。上限45でCPUは51.9%低下したが主観評価は変化なし。修正版では停止と終了の差を認めない。短時間・固定順・各1回のため持ち越しや起動前からの軽いガタつき、過去の配信時の原因は未確定。次は45 fps固定でスレッド数を比較し、推定と後処理の分離、各条件間の停止を含める。
+
+再現は camera_cursor_isolation を --ignored --nocapture --test-threads=1 で実行。上記と同じ機器名と要求fpsを指定。標準入力に capture → stop → live → stop → limited → stop → quit を1行ずつ送り、各状態の ISOLATE 通知後に評価。stop は入力と推定器の破棄後に stopped を通知。稼働区間の安全上限は120秒。
+
+#### OBS終了・再起動での追加観察（JST）
+
+6区間の記録完了は04:19:14。試験終了後、本人がOBSを終了すると「なめらか」、再起動で「少しガタつく」と報告。OBSログでは04:19:42.919に終了処理開始、04:20:05に新プロセス起動、04:20:07に新ログ開始。前後とも基本3840×2160、出力1664×936。時刻はログとプロセスの記録で、体感が変わった瞬間は未計測。先の表の「起動前」はOBS稼働中・UNM起動前。強いガタつきがUNM単独でも出るかは未確認。次はOBS有無×推定停止／稼働を同じ条件で比較し、併用時だけ悪化するかを先に判定する。
+
+
+#### OBSなしの再試験と比較（2026-12-18 JST）
+
+本人の追加観察ではOBSのウィンドウ表示から約1～2秒後に重くなり、終了直後に滑らかになった。ログ上は04:20:13.449にシーン切替、04:21:31.265に終了処理開始。ウィンドウ表示・体感の正確な時刻は未測定。OBS終了後に同じ試験実行ファイルとパネルで再測定。途中・終了時にOBSプロセスなし、OBSの新しい起動ログなし。
+
+| 区間 | OBSなし 秒 | 取得fps | 結果fps | CPU秒/秒 | OBSなし体感 | 前回OBSあり体感 |
+|---|---:|---:|---:|---:|---|---|
+| 起動前 | 4.73 | — | — | — | 滑らか | 少しガタつく |
+| 取得のみ | 4.00 | 88.24 | — | 0.223 | 滑らか | 少しガタつく |
+| 推定上限なし | 8.11 | 88.31 | 88.07 | 6.750 | 滑らか | 強くガタつく |
+| 推定上限45 | 3.36 | 88.38 | 44.77 | 3.367 | 滑らか | 強くガタつく |
+| 追跡停止 | 5.11 | — | — | 0.000 | 滑らか | 少しガタつく |
+| 終了後 | 4.12 | — | — | — | 滑らか | 少しガタつく |
+
+強いガタつきはこの2巡ではOBS稼働と推定の併用時のみ。6.750 CPU秒/秒で滑らか、前回3.715で強いガタつきのため、推定プロセスの平均CPUだけでは説明できない。UNM単独のスレッド数比較より先に、隔離OBSで空シーン、プレビュー有無、ソース群を切り分け、推定停止と稼働を交差させる。短時間・各1巡の体感評価で、個別原因およびクリック不能は未確定。
+
+
+## 2026-12-26　映像の認識を Rust へ入れ替え
+
+C++ の MediaPipe（12月25日の DLL、4スレッド）と、Rust 版を比べた。モデルは同じ。PC は 16 コア 32 スレッドで、ほかの作業の負荷が 10〜60％ある中の値。映像は保存していない。
+
+正しさ：`tests/pose` の14枚を最後まで処理し、出てくる信号・骨・送り先の名前はすべて同じ。差の最大は信号 0.017、確からしさ 0.004、骨と指の角度 0.99°（平均は 0.12° 以下）。
+
+実カメラ（Global Shutter Camera、640×480、人が写っている状態）、各4秒。Rust は優先度を1段上げた状態。
+
+| カメラ | 版 | 回数 | CPU 秒/秒 | 結果 fps | 遅延の中央値 ms | 遅延 P95 ms |
+|---|---|---:|---:|---:|---:|---:|
+| 90 コマ | C++ | 2 | 7.5〜7.8 | 72〜82 | 34〜40 | 42〜50 |
+| 90 コマ | Rust | 5 | 3.1〜3.3 | 65〜85 | 25〜37 | 35〜48 |
+| 60 コマ | C++ | 1 | 5.5 | 59.5 | 29 | 32 |
+| 60 コマ | Rust | 2 | 2.5 | 59.5 | 23 | 26〜27 |
+| 30 コマ | Rust | 2 | 1.1〜1.2 | 30 | 17〜20 | 22〜26 |
+
+- 60 コマの Rust は、ほかに1回、測定中に PC の負荷が 100％ 近くまで上がり、カメラの取得が 56、結果が 47 コマに落ちた。
+- PC が空いていた時の 90 コマの C++ は、CPU 5.7〜6.8、88 コマ、中央値 21〜27 ms だった。
+- 30 コマの指定では、カメラの次の画像を待たずに結果を送るようにした。P95 は 49〜50 ms から 28〜29 ms に縮み、CPU は増えなかった（画像を重ねる前の値）。
+
+次の画像の体を、前の画像の顔・手と重ねて計算する。結果は変わらない。重ねない場合との比較：
+
+| 条件 | 重ねない：結果 fps／中央値 ms | 重ねる：結果 fps／中央値 ms |
+|---|---:|---:|
+| 60 コマ | 48〜51／27〜30 | 59.5／23 |
+| 90 コマ | 46〜53／27〜30 | 65〜85／25〜37 |
+| 混雑の再現（下記） | 32〜35／35〜38 | 40〜41／57〜58 |
+
+処理が追いつかない時は、枚数が増える代わりに1枚あたりの遅延が増える。
+
+混雑の再現：8スレッドの中に、休まず計算する8つの相手と一緒に閉じ込めた。同じ条件の C++ は 42〜43 コマ、中央値 83〜99 ms。Rust は、重ねず優先度も上げない時に 14 コマ、86〜88 ms だった。この結果から、本体の優先度を「通常より上」にした。
+
+長時間：1.x の設定のまま、実カメラを毎秒30コマで20分。結果はほぼ30コマ（ほかの重い作業と重なった2分だけ 25〜27）、メモリーは 120〜136 MB で増え続けず、閉じたあとに残る物もない（画像を重ねる前の版）。
+
+配布用 ZIP は 61.6 MB から 26.4 MB になった。
+
+確かめていないこと：ゲームや OBS と一緒に使った時の体感、AVX2 のない PC での速さ、別の PC。
+
+### 手のハートを 1.4.0 と比べた
+
+同じカメラの映像（640×480、60コマ、両手のハート24秒、1429枚）を、配布した 1.4.0 の認識と 2.0 に読ませた。1人、1回だけの測定。
+
+| | 1.4.0 | 2.0 |
+|---|---:|---:|
+| 両手を取れた | 99.9% | 99.9% |
+| ハートの形になった | 99.7% | 99.6% |
+| 指の曲がりの揺れ（中央値） | 0.0094 | 0.0093 |
+| 画像を受け取ってから動きが出るまで（中央値） | 25 ms | 17 ms |
+
+手と指の取れ方は同じだった。公開文に「手の認識がよくなった」とは書かない。腕の位置、アバター側の見え方は、この測定では比べていない。
+
+### 止まった手の計算を省く
+
+実カメラ（640×480、机に向かう1人）、各5〜6秒。毎回計算する時と、省く時を交互に測った。
+
+| カメラ | 毎回計算：CPU 秒/秒 | 省く：CPU 秒/秒 | 省いて、認識を30回まで |
+|---|---:|---:|---:|
+| 60 コマ（各2回） | 2.3〜2.5 | 1.4〜1.6 | 1.1〜1.3 |
+| 90 コマ（各4回） | 3.2〜3.5 | 2.2〜3.0 | — |
+
+減る量は、手がどれだけ動くかで変わる。同じ画像を両方に読ませた比較（8秒×4回）では、省いた時の関節のずれは中央値で手の大きさの 7〜12%。毎回計算しても、続く2枚の間で同じだけ揺れる。手の有無が食い違ったのは、手1つずつの延べ1488回のうち45回。
+
+再現は `UNM_PROBE_CAMERA` に機器名を入れ、un-motion-core の `still_hands_comparison` を `--ignored --nocapture` で実行する。画像は残さない。

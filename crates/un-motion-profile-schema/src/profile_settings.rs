@@ -7,15 +7,12 @@
 //! 値を明示しなくても runtime built-in defaults へ fallback できる。
 //!
 //! 新しい tunable knob を追加するときは、この struct を拡張し、`runtime_host` など
-//! 実際に値を消費する場所で読む。Svelte supervisor は path + value command で
+//! 実際に値を消費する場所で読む。アプリの窓は path + value command で
 //! settings を更新する想定で、schema 全体を事前に知る必要はない。
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-
-/// UNMF/ZのLAN直接接続で使用する既定TCP port。
-pub const DEFAULT_UNMFZ_TCP_PORT: u16 = 47_447;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +36,12 @@ pub struct ProfileRuntimeSettings {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub zenoh_enabled: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub microphone_enabled: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub microphone_device: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub microphone_gain: Option<f32>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub zenoh_key_expr: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub zenoh_topic_mode: Option<String>,
@@ -46,15 +49,17 @@ pub struct ProfileRuntimeSettings {
 	pub zenoh_stream_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub zenoh_producer: Option<String>,
-	/// LAN内のSubscriberが明示TCP接続できる固定listen endpointを有効にする。
-	/// 未指定またはfalseならZenoh既定の自動探索・可変portだけを使う。
+	/// 版1 の UNMotionFrame だけを読めるアプリへも送る。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub zenoh_v1_enabled: Option<bool>,
+	/// 同じ合言葉を持つ別の PC へも送る。合言葉は人に渡しうるこの設定には書かず、`settings.toml` の `lanCode` に置く。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub zenoh_lan_enabled: Option<bool>,
-	/// `zenoh_lan_enabled` がtrueのときに全IPv4 interfaceで待ち受けるTCP port。
+	/// 合言葉も暗号化も無い TCP の口。版1 や外のアプリのために、書いた時だけ開く。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub zenoh_lan_port: Option<u16>,
+	pub zenoh_plain_tcp_port: Option<u16>,
 	/// Engine Type 識別子。GUI の "Engine" dropdown で選択される一級項目。
-	/// 認識される値: `"mediapipe-native"` / `"vmc"` / `"ifacialmocap"`。
+	/// 認識される値: `"mediapipe-native"` / `"vmc"` / `"ifacialmocap"` / `"microphone"`。
 	/// 未指定時は default (`mediapipe-native`) として扱う。
 	///
 	/// `runtime_selection.engine` が source of truth。
@@ -69,26 +74,20 @@ pub struct ProfileRuntimeSettings {
 	/// **MediaPipe Webcam 専用**: キャプチャ解像度 (例: `"1280x720"`)。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub resolution: Option<String>,
+	/// **カメラ専用**: 1コマで光をためる長さ。2 のべき乗の秒で、`-7` なら 1/128 秒。
+	/// 未指定なら、カメラの設定に触れない。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub media_pipe_running_mode: Option<String>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub media_pipe_holistic_enabled: Option<bool>,
-	/// Native MediaPipe の推論 delegate。認識される値:
-	/// `"xnnpack"` / `"cpu"`。未指定時は runtime 既定値を使う。
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub media_pipe_delegate: Option<String>,
-	/// Native MediaPipe delegate の thread 数。未指定時は runtime 既定値。
+	pub camera_exposure: Option<i32>,
+	/// 認識の進め方。1 なら顔と両手を順番に、未指定なら同時に計算する。
+	/// 2 以上は 1.x の「使うスレッド数」で、読み込む時に未指定へ直す。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub media_pipe_num_threads: Option<u32>,
-	/// Native MediaPipe Holistic graph の FlowLimiter を有効化する。
+	/// Optional per-camera live inference limit. Unset preserves every capture.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub media_pipe_holistic_flow_limiter_enabled: Option<bool>,
-	/// Native MediaPipe Holistic graph の FlowLimiter max_in_flight。
+	pub media_pipe_inference_fps: Option<u32>,
+	/// 手のまわりの絵が変わらない間、手の計算を省くか。未指定なら省く。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub media_pipe_holistic_flow_limiter_max_in_flight: Option<u32>,
-	/// Native MediaPipe Holistic graph の FlowLimiter max_in_queue。
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub media_pipe_holistic_flow_limiter_max_in_queue: Option<u32>,
+	pub media_pipe_reuse_still_hands: Option<bool>,
 	/// **VMC 受信 Engine 専用** (Engine Type = `"vmc"` のとき): VMC OSC listen
 	/// アドレス (例: `"0.0.0.0:39539"`)。未指定なら既定値 `0.0.0.0:39539` (VMC
 	/// 標準ポート: VSeeFace / Waidayo / mocopi 送信器の既定 port) を使う。
@@ -194,6 +193,9 @@ pub struct ProfileModifierSettings {
 	/// 演者固有 face landmark model。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub face_pose_model: Option<ProfileFacePoseModelSettings>,
+	/// 測って得た、その人の表情と視線の動く幅。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub face_range: Option<ProfileFaceRangeSettings>,
 }
 
 /// Engine (現状 MediaPipe Native) 内部の advanced post-process 規則。
@@ -216,10 +218,11 @@ pub struct ProfileMediaPipeAdvancedSettings {
 	pub head_source_switch_blend: Option<bool>,
 	/// 旧形式の共通 signal loss policy。部位別 policy が明示的に空文字の場合に参照する。
 	/// 部位別値の省略時は各部位の既定値を使う。既知の値は `rest-pose`、`hold`、`drop`。
+	/// 腕の `rest-pose` は机の上で、ほかに `rest-lap` (膝の上) と `rest-side` (体の横) がある。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub lost_signal_behavior: Option<String>,
-	/// 旧形式との読込・保存互換用。現在の後処理は部位別の
-	/// `lost_signal_{head,hands,arms}_rest_pose_blend` を使い、この値へはfallbackしない。
+	/// 旧形式との読込・保存互換用。部位別の `lost_signal_{head,hands,arms}_rest_pose_blend` も、
+	/// 腕の落ち着く先を選べるようになってからは使わない。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub lost_signal_rest_pose_blend: Option<f32>,
 	/// 旧形式との読込・保存互換用。現在の保持秒数は部位別の
@@ -246,10 +249,14 @@ pub struct ProfileMediaPipeAdvancedSettings {
 	pub lost_signal_arms_hold_seconds: Option<f32>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub lost_signal_recovery_seconds: Option<f32>,
+	/// 乗り出しの大きさ。`0.0` はその場から動かない、省略時は `1.0`。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lean_scale: Option<f32>,
+	/// ハートや拍手などの合図を見分けて添える。省略時は `true`。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub signs: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub head_from_pose: Option<bool>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub head_from_face_matrix: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub head_reconcile: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +277,16 @@ pub struct ProfileMediaPipeAdvancedSettings {
 	pub coordinate_correction: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub final_clamp: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileFaceRangeSettings {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub enabled: Option<bool>,
+	/// `[いちばん小さい値, 力を抜いた値, いちばん大きい値]`。読み取れなかった物は無い。
+	#[serde(default)]
+	pub channels: std::collections::BTreeMap<String, [f32; 3]>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -312,6 +329,11 @@ pub struct ProfilePipelineComponents {
 	pub input_pixel_format: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub input_repeat: Option<bool>,
+	/// 録った動きの、使う所の始まりと終わり（秒）。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub input_start_seconds: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub input_end_seconds: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub input_ffmpeg_path: Option<String>,
 	/// MediaPipe input preprocessing。既知の値は `"off"`、`"temporal-iir"`。
@@ -348,12 +370,10 @@ mod tests {
 			zenoh_enabled: Some(true),
 			zenoh_key_expr: Some("un-motion/frame".to_string()),
 			zenoh_lan_enabled: Some(true),
-			zenoh_lan_port: Some(DEFAULT_UNMFZ_TCP_PORT),
-			media_pipe_delegate: Some("xnnpack".to_string()),
-			media_pipe_num_threads: Some(2),
-			media_pipe_holistic_flow_limiter_enabled: Some(true),
-			media_pipe_holistic_flow_limiter_max_in_flight: Some(2),
-			media_pipe_holistic_flow_limiter_max_in_queue: Some(1),
+			zenoh_plain_tcp_port: Some(47_447),
+			media_pipe_num_threads: Some(1),
+			media_pipe_inference_fps: Some(45),
+			media_pipe_reuse_still_hands: Some(false),
 			modifier: Some(ProfileModifierSettings {
 				hands_enabled: Some(true),
 				eye_open_bias: Some(0.75),
@@ -370,10 +390,8 @@ mod tests {
 		assert!(text.contains("fps = 90"));
 		assert!(text.contains("zenohEnabled = true"));
 		assert!(text.contains("zenohLanEnabled = true"));
-		assert!(text.contains("zenohLanPort = 47447"));
-		assert!(text.contains("mediaPipeDelegate = \"xnnpack\""));
-		assert!(text.contains("mediaPipeNumThreads = 2"));
-		assert!(text.contains("mediaPipeHolisticFlowLimiterMaxInFlight = 2"));
+		assert!(text.contains("zenohPlainTcpPort = 47447"));
+		assert!(text.contains("mediaPipeNumThreads = 1"));
 		assert!(text.contains("[modifier]"));
 		assert!(text.contains("eyeOpenBias = 0.75"));
 		assert!(text.contains("[modifier.postProcessRules]"));
@@ -382,12 +400,10 @@ mod tests {
 		assert_eq!(parsed.fps, Some(90));
 		assert_eq!(parsed.zenoh_enabled, Some(true));
 		assert_eq!(parsed.zenoh_lan_enabled, Some(true));
-		assert_eq!(parsed.zenoh_lan_port, Some(DEFAULT_UNMFZ_TCP_PORT));
-		assert_eq!(parsed.media_pipe_delegate.as_deref(), Some("xnnpack"));
-		assert_eq!(parsed.media_pipe_num_threads, Some(2));
-		assert_eq!(parsed.media_pipe_holistic_flow_limiter_enabled, Some(true));
-		assert_eq!(parsed.media_pipe_holistic_flow_limiter_max_in_flight, Some(2));
-		assert_eq!(parsed.media_pipe_holistic_flow_limiter_max_in_queue, Some(1));
+		assert_eq!(parsed.zenoh_plain_tcp_port, Some(47_447));
+		assert_eq!(parsed.media_pipe_num_threads, Some(1));
+		assert_eq!(parsed.media_pipe_inference_fps, Some(45));
+		assert_eq!(parsed.media_pipe_reuse_still_hands, Some(false));
 		assert_eq!(parsed.modifier.as_ref().and_then(|modifier| modifier.hands_enabled), Some(true));
 		assert_eq!(parsed.modifier.as_ref().and_then(|modifier| modifier.eye_open_bias), Some(0.75));
 		assert_eq!(

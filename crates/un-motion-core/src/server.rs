@@ -13,7 +13,6 @@ use std::time::Duration;
 use crate::{ActiveProfileRequest, CoreApiConfig, CoreControlState, CoreEvent, CoreProfileDocument, CoreSnapshot, RuntimeStatus};
 
 const TELEMETRY_STREAM_INTERVAL_MS: u64 = 250;
-const TAURI_WEBVIEW_ORIGINS: &[&str] = &["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +68,28 @@ pub struct FacePoseModelBuildRequest {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct FaceRangeStepRequest {
+	pub step: String,
+	/// この顔を探し始める。
+	#[serde(default)]
+	pub begin: bool,
+}
+
+fn yes() -> bool {
+	true
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingRequest {
+	pub name: String,
+	/// 送る通りの動きを録る。書かなければ、そうする。
+	#[serde(default = "yes")]
+	pub as_sent: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct AnalysisExtrasCaptureRequest {
 	pub output_dir: PathBuf,
 	#[serde(default = "default_analysis_extras_duration_ms")]
@@ -98,8 +119,12 @@ pub fn configure_api(cfg: &mut web::ServiceConfig) {
 		.service(calibrate_neutral)
 		.service(clear_neutral_calibration)
 		.service(build_face_pose_model)
+		.service(measure_face_step)
+		.service(finish_face_range)
+		.service(begin_recording)
+		.service(end_recording)
 		.service(capture_unmotion_pose)
-		.service(capture_analysis_extras)
+		.service(read_figure)
 		.service(profiles)
 		.service(profile_document)
 		.service(set_profile_document)
@@ -110,6 +135,10 @@ pub fn configure_api(cfg: &mut web::ServiceConfig) {
 		.service(telemetry_stream)
 		.service(events)
 		.service(events_stream);
+	// 入力画像をファイルに書く。開発用の構成だけに置き、配布版には入れない。
+	if cfg!(feature = "diagnostic-images") {
+		cfg.service(capture_analysis_extras);
+	}
 }
 
 fn core_api_cors() -> Cors {
@@ -118,6 +147,8 @@ fn core_api_cors() -> Cors {
 		.allowed_methods(["GET", "POST", "PUT", "OPTIONS"])
 		.allowed_headers([header::CONTENT_TYPE])
 		.max_age(3600)
+		// 開いているウェブサイトから、読めないまでも操作だけ送り込まれるのを断る。
+		.block_on_origin_mismatch(true)
 }
 
 fn is_allowed_core_api_origin(origin: &header::HeaderValue) -> bool {
@@ -125,7 +156,7 @@ fn is_allowed_core_api_origin(origin: &header::HeaderValue) -> bool {
 		return false;
 	};
 
-	TAURI_WEBVIEW_ORIGINS.contains(&origin) || is_loopback_http_origin(origin)
+	is_loopback_http_origin(origin)
 }
 
 fn is_loopback_http_origin(origin: &str) -> bool {
@@ -157,9 +188,22 @@ pub async fn run_api_server(config: CoreApiConfig, state: CoreControlState) -> s
 	let state_for_auto_start = state.clone();
 	let config_data = web::Data::new(config);
 	let state_data = web::Data::new(state);
+	// 口を取れてから動かし始める。ふさがっていれば、カメラに触れる前に終わる。
+	let server = HttpServer::new(move || {
+		App::new()
+			.wrap(core_api_cors())
+			.app_data(config_data.clone())
+			.app_data(state_data.clone())
+			.configure(configure_api)
+	})
+	.workers(api_worker_threads)
+	.bind(bind_addr)?;
+	for addr in server.addrs() {
+		println!("listening on {addr}");
+	}
 	if auto_start_runtime {
 		// `selected_profile_id` の現在値で runtime を起動。失敗しても API server は
-		// 上げて Supervisor からエラーを観測できるようにする (Capturer 終了は避ける)。
+		// 上げてアプリの窓からエラーを観測できるようにする (Capturer 終了は避ける)。
 		let status = state_for_auto_start.start_runtime().await;
 		if !status.running {
 			tracing::warn!(
@@ -175,17 +219,7 @@ pub async fn run_api_server(config: CoreApiConfig, state: CoreControlState) -> s
 			);
 		}
 	}
-	HttpServer::new(move || {
-		App::new()
-			.wrap(core_api_cors())
-			.app_data(config_data.clone())
-			.app_data(state_data.clone())
-			.configure(configure_api)
-	})
-	.workers(api_worker_threads)
-	.bind(bind_addr)?
-	.run()
-	.await
+	server.run().await
 }
 
 #[get("/healthz")]
@@ -194,12 +228,20 @@ async fn healthz() -> impl Responder {
 }
 
 #[post("/api/core/exit")]
-async fn exit_core() -> impl Responder {
-	actix_web::rt::spawn(async {
+async fn exit_core(state: web::Data<CoreControlState>) -> impl Responder {
+	actix_web::rt::spawn(async move {
 		tokio::time::sleep(Duration::from_millis(100)).await;
+		stop_before_exit(&state).await;
 		std::process::exit(0);
 	});
 	web::Json(HealthResponse { ok: true })
+}
+
+/// カメラの設定を元へ戻し、録画を書き終える。窓は7秒で見切るので、その前に諦める。
+pub(crate) async fn stop_before_exit(state: &CoreControlState) {
+	if tokio::time::timeout(Duration::from_secs(6), state.stop_runtime()).await.is_err() {
+		tracing::warn!("the runtime did not stop in time; exiting anyway");
+	}
 }
 
 #[get("/api/status")]
@@ -274,10 +316,63 @@ async fn build_face_pose_model(
 	}
 }
 
+#[post("/api/runtime/face-range/step")]
+async fn measure_face_step(
+	state: web::Data<CoreControlState>,
+	request: web::Json<FaceRangeStepRequest>,
+	target: web::Query<CalibrationTargetQuery>,
+) -> HttpResponse {
+	match state
+		.measure_face_step(&request.step, request.begin, target.expected_profile_id.as_deref())
+		.await
+	{
+		Ok(held) => HttpResponse::Ok().json(serde_json::json!({ "held": held })),
+		Err(error) => HttpResponse::BadRequest().body(error.to_string()),
+	}
+}
+
+#[post("/api/runtime/face-range/finish")]
+async fn finish_face_range(state: web::Data<CoreControlState>, target: web::Query<CalibrationTargetQuery>) -> HttpResponse {
+	match state.finish_face_range(target.expected_profile_id.as_deref()).await {
+		Ok(selection) => HttpResponse::Ok().json(ProfileDocumentResponse { selection }),
+		Err(error) => HttpResponse::BadRequest().body(error.to_string()),
+	}
+}
+
+#[post("/api/runtime/recording/begin")]
+async fn begin_recording(
+	state: web::Data<CoreControlState>,
+	request: web::Json<RecordingRequest>,
+	target: web::Query<CalibrationTargetQuery>,
+) -> HttpResponse {
+	let begun = state.begin_recording(&request.name, request.as_sent, target.expected_profile_id.as_deref());
+	match begun.await {
+		Ok(path) => HttpResponse::Ok().json(serde_json::json!({ "path": path })),
+		Err(error) => HttpResponse::BadRequest().body(format!("{error:#}")),
+	}
+}
+
+#[post("/api/runtime/recording/end")]
+async fn end_recording(state: web::Data<CoreControlState>, target: web::Query<CalibrationTargetQuery>) -> HttpResponse {
+	match state.end_recording(target.expected_profile_id.as_deref()).await {
+		Ok(path) => HttpResponse::Ok().json(serde_json::json!({ "path": path })),
+		Err(error) => HttpResponse::BadRequest().body(format!("{error:#}")),
+	}
+}
+
 #[get("/api/runtime/unmf/pose")]
 async fn capture_unmotion_pose(state: web::Data<CoreControlState>) -> HttpResponse {
 	match state.capture_unmotion_frame().await {
 		Ok(frame) => HttpResponse::Ok().json(frame),
+		Err(error) => HttpResponse::BadRequest().body(error.to_string()),
+	}
+}
+
+#[get("/api/runtime/figure")]
+async fn read_figure(state: web::Data<CoreControlState>) -> HttpResponse {
+	match state.read_figure().await {
+		Ok(Some(figure)) => HttpResponse::Ok().json(figure),
+		Ok(None) => HttpResponse::NoContent().finish(),
 		Err(error) => HttpResponse::BadRequest().body(error.to_string()),
 	}
 }
@@ -489,6 +584,29 @@ mod tests {
 	}
 
 	#[actix_web::test]
+	async fn a_web_site_cannot_operate_the_capturer() {
+		let app = test::init_service(
+			App::new()
+				.wrap(core_api_cors())
+				.app_data(web::Data::new(CoreControlState::default()))
+				.configure(configure_api),
+		)
+		.await;
+		for (origin, ok) in [
+			(None, true),
+			(Some("http://127.0.0.1:5173"), true),
+			(Some("https://example.com"), false),
+		] {
+			let mut request = test::TestRequest::post().uri("/api/runtime/stop");
+			if let Some(origin) = origin {
+				request = request.insert_header((header::ORIGIN, origin));
+			}
+			let reply = test::try_call_service(&app, request.to_request()).await;
+			assert_eq!(reply.is_ok_and(|r| r.status().is_success()), ok, "{origin:?}");
+		}
+	}
+
+	#[actix_web::test]
 	async fn rest_start_stop_status_endpoints_work() {
 		let app = test::init_service(
 			App::new()
@@ -518,6 +636,8 @@ mod tests {
 			"/api/runtime/calibration/neutral",
 			"/api/runtime/calibration/neutral/clear",
 			"/api/runtime/face-pose-model/build",
+			"/api/runtime/face-range/finish",
+			"/api/runtime/recording/end",
 		] {
 			let uri = format!("{path}?expectedProfileId=not-the-active-profile");
 			let response = test::call_service(
@@ -531,35 +651,6 @@ mod tests {
 			assert_eq!(state.profile_document().await, before);
 		}
 		assert!(!state.status().await.running);
-	}
-
-	#[actix_web::test]
-	async fn cors_allows_tauri_webview_origin() {
-		let app = test::init_service(
-			App::new()
-				.wrap(core_api_cors())
-				.app_data(web::Data::new(CoreControlState::default()))
-				.configure(configure_api),
-		)
-		.await;
-
-		let response = test::call_service(
-			&app,
-			test::TestRequest::get()
-				.uri("/api/status")
-				.insert_header((header::ORIGIN, "tauri://localhost"))
-				.to_request(),
-		)
-		.await;
-
-		assert_eq!(response.status(), StatusCode::OK);
-		assert_eq!(
-			response
-				.headers()
-				.get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-				.and_then(|value| value.to_str().ok()),
-			Some("tauri://localhost")
-		);
 	}
 
 	#[actix_web::test]
@@ -610,7 +701,7 @@ mod tests {
 		)
 		.await;
 
-		assert_eq!(response.status(), StatusCode::OK);
+		assert!(!response.status().is_success());
 		assert!(response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
 	}
 

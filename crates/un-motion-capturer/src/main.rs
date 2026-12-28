@@ -1,9 +1,9 @@
 //! `un-motion-capturer`: 入力ソース (MediaPipe Native / iFacialMocap / 外部 VMC / UNMotion) を
 //! `UNMotionFrame v1.1` と VMC で配信する Capturer プロセス。
 //!
-//! UN Motion Supervisor (`un-motion-supervisor`) から spawn される想定で、自分の HTTP API
+//! アプリの窓 (`un-motion`) から spawn される想定で、自分の HTTP API
 //! を `--bind` で指定された port (既定 0 = OS 割り当て) で listen し、stdout に `listening
-//! on <addr>` を出力する。Supervisor 側はこの行をパースして HTTP client から制御する。
+//! on <addr>` を出力する。アプリの窓側はこの行をパースして HTTP client から制御する。
 //!
 //! Phase D 時点では既存の `un-motion-core::run_api_server` をそのまま起動する thin
 //! wrapper。tray は持たず、終了は HTTP `POST /api/core/exit` または SIGTERM (Ctrl+C)
@@ -16,7 +16,7 @@ use std::backtrace::Backtrace;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -56,22 +56,22 @@ struct Cli {
 	profile_root: Option<PathBuf>,
 
 	/// HTTP API を bind する直前に `selected_profile_id` で runtime を auto-start する。
-	/// 既定は true (un-motion-capturer の本来の用途。Supervisor / 単体 `cargo run`
+	/// 既定は true (un-motion-capturer の本来の用途。アプリの窓 / 単体 `cargo run`
 	/// のどちらの経路でも「起動 = 推論開始」を実現する)。
 	/// debug 時に API server だけ立ち上げて runtime を後で手動 start したいときは
 	/// `--no-auto-start` を渡す。
 	#[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
 	auto_start: bool,
 
-	/// 起動時に auto-start する profile id。Supervisor は profile ごとの Capturer を
+	/// 起動時に auto-start する profile id。アプリの窓は profile ごとの Capturer を
 	/// spawn するときにこれを渡し、共有 user store の active profile を変えずに
 	/// この Capturer 内だけの selected profile として扱う。
 	#[arg(long)]
 	active_profile: Option<String>,
 
 	/// システムトレイ常駐を有効化する (Windows のみ)。動作中はタスクトレイにアイコンが
-	/// 出てホバー / コンテキストメニューから PID 確認と Supervisor Console 起動 / Exit
-	/// が行える。Supervisor から spawn する場合は既定 ON、`cargo run -p un-motion-capturer`
+	/// 出てホバー / コンテキストメニューから PID 確認とアプリの窓起動 / Exit
+	/// が行える。アプリの窓から spawn する場合は既定 ON、`cargo run -p un-motion-capturer`
 	/// で単体起動する場合は `--with-tray` を明示する。
 	///
 	/// 内部的には `un-motion-core::run_core_with_tray` が main thread を握り、API server
@@ -80,9 +80,9 @@ struct Cli {
 	#[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
 	with_tray: bool,
 
-	/// `--with-tray` 時にコンテキストメニュー "Open Supervisor Console" から起動する
-	/// Supervisor の exe path。`None` の場合は実行ファイルと同じディレクトリにある
-	/// `un-motion-supervisor[.exe]` を自動探索する。
+	/// `--with-tray` 時にコンテキストメニュー 「U.N. Motion を開く」 から起動する
+	/// アプリの窓の exe path。`None` の場合は実行ファイルと同じディレクトリにある
+	/// `un-motion[.exe]` を自動探索する。
 	#[arg(long)]
 	supervisor_exe: Option<PathBuf>,
 
@@ -116,6 +116,25 @@ struct FlickerTestSummary {
 	dominant_amplitude: f32,
 }
 
+/// ゲームや録画で PC が混んでも、動きが途切れにくいようにする。上げるのは1段だけ。
+/// CPU を取り合う試験では、動きの数が約2倍になり、遅れが半分になった。
+#[cfg(windows)]
+fn run_ahead_of_background_work() {
+	#[link(name = "kernel32")]
+	unsafe extern "system" {
+		fn GetCurrentProcess() -> isize;
+		fn SetPriorityClass(process: isize, class: u32) -> i32;
+	}
+	const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
+	// SAFETY: 自分自身を指す定数の取っ手と、文書にある値だけを渡す。
+	if unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } == 0 {
+		tracing::warn!("process priority was not raised: {}", std::io::Error::last_os_error());
+	}
+}
+
+#[cfg(not(windows))]
+fn run_ahead_of_background_work() {}
+
 fn main() -> anyhow::Result<()> {
 	install_panic_log_hook("un-motion-capturer");
 	// `UN_MOTION_LOG` 環境変数で log filter を上書き可能。
@@ -124,18 +143,18 @@ fn main() -> anyhow::Result<()> {
 	// debug で stderr に流す。
 	//
 	// 重要: 出力先を **明示的に stderr** にする。`tracing_subscriber::fmt()` の既定
-	// writer は stdout だが、Supervisor から spawn された Capturer の stdout は
+	// writer は stdout だが、アプリの窓から spawn された Capturer の stdout は
 	// `Stdio::null()` で握り潰され、stderr のみが `Stdio::piped()` で読まれて GUI の
 	// 「Capturer #N stderr」欄に集約される。これを取り違えると GUI 上は「何も
 	// 出ていない」沈黙故障に見える (Phase E debug で実際に踏んだ)。
 	// 既定 `info`: VMC 受信 engine の 1 frame ごとの DEBUG (約 280 lines/sec) は
-	// Supervisor GUI の stderr ring buffer を高速ローテートさせ可読性を著しく下げる
+	// アプリの窓の stderr ring buffer を高速ローテートさせ可読性を著しく下げる
 	// ため除外する。詳細トレースが必要なときは `UN_MOTION_LOG` 環境変数で opt-in:
 	//   set UN_MOTION_LOG=info,un_motion_runtime=debug
 	let filter =
 		tracing_subscriber::EnvFilter::try_from_env("UN_MOTION_LOG").unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-	// `with_ansi(false)`: Supervisor は Capturer の stderr を `Stdio::piped()` で
-	// 受け取り、そのまま Tauri WebView (HTML) のテキストノードに流すため、
+	// `with_ansi(false)`: アプリの窓は Capturer の stderr を `Stdio::piped()` で
+	// 受け取り、そのまま文字として扱うため、
 	// 既定 (TTY 検出ベース) で ANSI 色エスケープシーケンスが出力されていると
 	// `[2m...[0m`, `[32m INFO[0m` のような目視ノイズになる (Phase E debug で
 	// ユーザー報告)。GUI 表示先には色情報を出さないと決め打ちして無効化する。
@@ -147,6 +166,7 @@ fn main() -> anyhow::Result<()> {
 		.with_ansi(false)
 		.compact()
 		.init();
+	run_ahead_of_background_work();
 
 	let cli = Cli::parse();
 	let bind_addr: SocketAddr = cli.bind.parse().with_context(|| format!("invalid --bind value: {}", cli.bind))?;
@@ -170,7 +190,7 @@ fn main() -> anyhow::Result<()> {
 		CoreControlState::from_profile_document(document, Some(store))
 	} else {
 		// Phase E settings policy: ユーザーディレクトリを共有しつつ初回起動時のみ
-		// bundled templates をコピーする。Supervisor も Capturer も同じ helper を
+		// bundled templates をコピーする。アプリの窓も Capturer も同じ helper を
 		// 使う設計だが、Capturer を単体起動 (`un-motion-capturer.exe`) した場合に
 		// 備えて Capturer 側でも seeding を試みる (`seed_from_templates` は idempotent)。
 		let store = CoreProfileDocumentStore::from_user_dir(user_config_dir());
@@ -206,9 +226,7 @@ fn main() -> anyhow::Result<()> {
 	if cli.with_tray && cfg!(target_os = "windows") {
 		// Windows tray 経路: main thread を tray (tao event loop) が握る。
 		// API server は内部で `actix_web::rt::System::new().block_on(...)` を別 thread で
-		// spawn する。`report_bind_addr` 相当の listening 通知は ここで先出しする
-		// (Supervisor は `/healthz` で待つので tao event loop 開始前で十分)。
-		report_bind_addr_sync(bind_addr);
+		// spawn する。
 		let tray_options = build_capturer_tray_options(pid, cli.supervisor_exe.as_deref())?;
 		run_core_with_tray(api_config, state, tray_options)?;
 		return Ok(());
@@ -222,10 +240,7 @@ fn main() -> anyhow::Result<()> {
 		.worker_threads(api_config.normalized_api_worker_threads())
 		.enable_all()
 		.build()?;
-	runtime.block_on(async move {
-		report_bind_addr(bind_addr).await;
-		run_api_server(api_config, state).await
-	})?;
+	runtime.block_on(async move { run_api_server(api_config, state).await })?;
 	Ok(())
 }
 
@@ -256,15 +271,15 @@ fn install_panic_log_hook(process_name: &'static str) {
 ///
 /// メニュー構成:
 /// - tooltip: `UN Motion Capturer (PID xxxxx)` (タスクトレイホバー時)
-/// - "Open Supervisor Console": `supervisor_exe` を `Command::spawn`
+/// - "Open U.N. Motion": `supervisor_exe` を `Command::spawn`
 /// - "Exit Capturer (PID xxxxx)": tao event loop を終了して main thread を解放
 ///
-/// `open_on_startup = false` を指定して Capturer 起動時に Supervisor を勝手に立ち上げない
-/// (Capturer は Supervisor から spawn されることもあれば、独立起動されることもある)。
+/// `open_on_startup = false` を指定して Capturer 起動時にアプリの窓を勝手に立ち上げない
+/// (Capturer はアプリの窓から spawn されることもあれば、独立起動されることもある)。
 fn build_capturer_tray_options(pid: u32, supervisor_exe_hint: Option<&Path>) -> anyhow::Result<TrayOptions> {
 	let supervisor_exe = supervisor_exe_hint.map(PathBuf::from).or_else(resolve_supervisor_exe_from_self);
 	let tooltip = format!("UN Motion Capturer (PID {pid})");
-	let open_label = "Open Supervisor Console".to_string();
+	let open_label = "U.N. Motion を開く / Open U.N. Motion".to_string();
 	let exit_label = format!("Exit Capturer (PID {pid})");
 	Ok(TrayOptions {
 		tooltip: Some(tooltip),
@@ -564,7 +579,7 @@ fn dominant_luma_frequency(values: &[f32], sample_fps: f32) -> (f32, f32) {
 	(best_hz, best_amplitude)
 }
 
-/// Phase E settings policy (Capturer 側 entry point 用)。Supervisor の
+/// Phase E settings policy (Capturer 側 entry point 用)。アプリの窓の
 /// `app_config_dir()` と同じ規約: `%APPDATA%\UN Motion\` (Linux:
 /// `$XDG_CONFIG_HOME/un-motion/`)。`UN_MOTION_CONFIG_DIR` で上書き可。
 fn user_config_dir() -> PathBuf {
@@ -583,7 +598,7 @@ fn user_config_dir() -> PathBuf {
 	PathBuf::from(".").join("un-motion-config")
 }
 
-/// Phase E: bundled テンプレートの探索ルール。Supervisor の
+/// Phase E: bundled テンプレートの探索ルール。アプリの窓の
 /// `bundled_template_profiles_dir()` と同じ規約。
 fn bundled_template_profiles_dir() -> Option<PathBuf> {
 	if let Ok(exe) = env::current_exe()
@@ -596,11 +611,11 @@ fn bundled_template_profiles_dir() -> Option<PathBuf> {
 	}
 	// dev: cargo run -p un-motion-capturer。crate は `crates/un-motion-capturer/`
 	// にあるので 2 つ上が workspace root。
-	let workspace_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+	#[cfg(debug_assertions)]
+	if let Some(p) = Path::new(env!("CARGO_MANIFEST_DIR"))
 		.parent()
 		.and_then(Path::parent)
-		.map(|root| root.join("profiles"));
-	if let Some(p) = workspace_candidate
+		.map(|root| root.join("profiles"))
 		&& p.is_dir()
 	{
 		return Some(p);
@@ -609,36 +624,14 @@ fn bundled_template_profiles_dir() -> Option<PathBuf> {
 }
 
 /// 実行ファイル (= `un-motion-capturer[.exe]`) と同じディレクトリにある
-/// `un-motion-supervisor[.exe]` を探す。`cargo run --release` 時に Supervisor の
-/// build.rs が `target/release` に両方の exe を配置する想定。
+/// `un-motion[.exe]` (アプリの窓) を探す。
 fn resolve_supervisor_exe_from_self() -> Option<PathBuf> {
 	let current_exe = std::env::current_exe().ok()?;
 	let dir = current_exe.parent()?;
-	let candidates = if cfg!(target_os = "windows") {
-		vec![dir.join("un-motion-supervisor.exe")]
+	let window = dir.join(if cfg!(target_os = "windows") {
+		"un-motion.exe"
 	} else {
-		vec![dir.join("un-motion-supervisor")]
-	};
-	candidates.into_iter().find(|p| p.is_file())
-}
-
-fn report_bind_addr_sync(bind_addr: SocketAddr) {
-	let addr = if bind_addr.port() == 0 {
-		SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-	} else {
-		bind_addr
-	};
-	println!("listening on {addr}");
-}
-
-/// HTTP server が listen している (はずの) アドレスを stdout に "listening on <addr>" 形式で
-/// 1 行出力する。port が `0` の場合は OS 割り当てを actix_web 4 では取り出す術がないため、
-/// 利用者は明示ポートを指定するか、HTTP API の `/healthz` で待ち合わせる運用とする。
-async fn report_bind_addr(bind_addr: SocketAddr) {
-	let addr = if bind_addr.port() == 0 {
-		SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-	} else {
-		bind_addr
-	};
-	println!("listening on {addr}");
+		"un-motion"
+	});
+	window.is_file().then_some(window)
 }

@@ -1,6 +1,6 @@
 use std::env;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use nokhwa::utils::{ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
@@ -8,9 +8,8 @@ use serde::Serialize;
 use un_motion_input_webcam_directshow::{
 	DirectShowCaptureConfig, DirectShowWebcamBackend, WebcamCaptureBackend, list_directshow_capture_formats,
 };
-use un_motion_mediapipe_native::{
-	NativeMediaPipeOptions, NativeMediaPipeRuntime, RUNNING_MODE_IMAGE, RgbImageRef, resolve_media_pipe_root, resolve_native_dir,
-};
+use un_motion_interfaces::ImageFrame;
+use un_motion_mediapipe_native::{Effort, NativeMediaPipeImageEngine, Parts};
 
 #[cfg(windows)]
 use windows::Win32::Media::DirectShow::ICreateDevEnum;
@@ -49,9 +48,7 @@ struct ProbeSummary {
 	camera_name: String,
 	requested: String,
 	actual: String,
-	frame_image: String,
-	dll: String,
-	return_code: i32,
+	frame_image: Option<String>,
 	width: u32,
 	height: u32,
 	pose_landmarks: u32,
@@ -89,8 +86,6 @@ struct Args {
 	resolution: (u32, u32),
 	fps: u32,
 	timing_seconds: Option<f32>,
-	media_pipe_root: PathBuf,
-	dll: Option<PathBuf>,
 	output_image: Option<PathBuf>,
 }
 
@@ -116,35 +111,11 @@ fn main() -> anyhow::Result<()> {
 		return Ok(());
 	}
 	let captured = capture_camera_frame(&args)?;
-	let image_path = args.output_image.unwrap_or_else(default_output_image_path);
-	save_rgb_png(&image_path, &captured.rgb, captured.width, captured.height)?;
-
-	let original_cwd = env::current_dir().context("failed to read current directory")?;
-	let media_pipe_input = absolutize(&original_cwd, &args.media_pipe_root);
-	let media_pipe_root = resolve_media_pipe_root(&media_pipe_input)?;
-	let native_dir = resolve_native_dir(&media_pipe_input, &media_pipe_root);
-	let dll_path = args.dll.unwrap_or_else(|| native_dir.join("un-motion-mediapipe.dll"));
-	let dll_path = absolutize(&original_cwd, &dll_path)
-		.canonicalize()
-		.with_context(|| format!("failed to resolve DLL {}", dll_path.display()))?;
-	configure_native_env(&media_pipe_root);
-
-	let mut native = NativeMediaPipeRuntime::open_with_options(
-		&dll_path,
-		NativeMediaPipeOptions {
-			running_mode: RUNNING_MODE_IMAGE,
-			..NativeMediaPipeOptions::desktop_video()
-		},
-	)?;
-	let output = native.process_rgb_at(
-		RgbImageRef {
-			bytes: &captured.rgb,
-			width: captured.width,
-			height: captured.height,
-			stride: captured.width.saturating_mul(3),
-		},
-		0,
-	)?;
+	if let Some(path) = &args.output_image {
+		save_rgb_png(path, &captured.rgb, captured.width, captured.height)?;
+	}
+	let frame = ImageFrame::new_rgb8(0, 0, "probe", captured.width, captured.height, captured.rgb)?;
+	let output = NativeMediaPipeImageEngine::new(Parts { face: true, hands: true }, Effort::FULL).process_rgb_frame(&frame)?;
 
 	let summary = ProbeSummary {
 		device: args.device.unwrap_or_else(|| "first-camera".to_string()),
@@ -153,9 +124,7 @@ fn main() -> anyhow::Result<()> {
 		camera_name: captured.camera_name,
 		requested: captured.requested,
 		actual: captured.actual,
-		frame_image: image_path.display().to_string(),
-		dll: dll_path.display().to_string(),
-		return_code: output.return_code,
+		frame_image: args.output_image.map(|path| path.display().to_string()),
 		width: captured.width,
 		height: captured.height,
 		pose_landmarks: output.pose.landmark_count,
@@ -177,8 +146,6 @@ impl Args {
 		let mut resolution = (1280_u32, 720_u32);
 		let mut fps = 30_u32;
 		let mut timing_seconds = None;
-		let mut media_pipe_root = PathBuf::from(".");
-		let mut dll = None;
 		let mut output_image = None;
 		let mut args = env::args().skip(1);
 		while let Some(arg) = args.next() {
@@ -211,8 +178,6 @@ impl Args {
 							.max(0.1),
 					);
 				}
-				"--media-pipe-root" => media_pipe_root = args.next().map(PathBuf::from).context("missing --media-pipe-root value")?,
-				"--dll" => dll = args.next().map(PathBuf::from),
 				"--output-image" => output_image = args.next().map(PathBuf::from),
 				"--help" | "-h" => {
 					print_usage();
@@ -229,8 +194,6 @@ impl Args {
 			resolution,
 			fps,
 			timing_seconds,
-			media_pipe_root,
-			dll,
 			output_image,
 		})
 	}
@@ -238,7 +201,7 @@ impl Args {
 
 fn print_usage() {
 	eprintln!(
-		"usage: un-motion-native-camera-probe [--list] [--list-formats] [--backend nokhwa|directshow] [--device \"OBS Virtual Camera\"] [--resolution 1280x720] [--fps 30] [--timing-seconds 5] [--media-pipe-root .] [--dll path] [--output-image path]"
+		"usage: un-motion-native-camera-probe [--list] [--list-formats] [--backend nokhwa|directshow] [--device \"OBS Virtual Camera\"] [--resolution 1280x720] [--fps 30] [--timing-seconds 5] [--output-image path]"
 	);
 }
 
@@ -645,49 +608,10 @@ fn percentile(sorted_values: &[f32], percentile: f32) -> f32 {
 	sorted_values[index]
 }
 
-fn default_output_image_path() -> PathBuf {
-	PathBuf::from("target")
-		.join("vmc-captures")
-		.join(format!("native-camera-input-{}.png", now_unix_ms()))
-}
-
 fn save_rgb_png(path: &Path, bytes: &[u8], width: u32, height: u32) -> anyhow::Result<()> {
 	if let Some(parent) = path.parent() {
 		std::fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
 	}
 	image::save_buffer_with_format(path, bytes, width, height, image::ColorType::Rgb8, image::ImageFormat::Png)
 		.with_context(|| format!("failed to write {}", path.display()))
-}
-
-fn configure_native_env(media_pipe_root: &Path) {
-	unsafe {
-		env::set_var(
-			"UN_MOTION_MEDIAPIPE_MODEL",
-			media_pipe_root.join("models/pose_landmarker_lite.task"),
-		);
-		env::set_var(
-			"UN_MOTION_MEDIAPIPE_HAND_MODEL",
-			media_pipe_root.join("models/hand_landmarker.task"),
-		);
-		env::set_var(
-			"UN_MOTION_MEDIAPIPE_FACE_MODEL",
-			media_pipe_root.join("models/face_landmarker.task"),
-		);
-		env::set_var("UN_MOTION_MEDIAPIPE_QUIET", "1");
-		env::set_var("UN_MOTION_MEDIAPIPE_LOG_LEVEL", "3");
-		env::set_var("TF_CPP_MIN_LOG_LEVEL", "3");
-		env::set_var("GLOG_minloglevel", "2");
-	}
-}
-
-fn absolutize(base: &Path, path: &Path) -> PathBuf {
-	if path.is_absolute() { path.to_path_buf() } else { base.join(path) }
-}
-
-fn now_unix_ms() -> u64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_millis()
-		.min(u128::from(u64::MAX)) as u64
 }

@@ -1,0 +1,44 @@
+[package]
+rust-version = "1.100"
+name = "un-motion"
+description = "U.N. Motion — Native UNUIT Desktop Console"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "un-motion"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cpal = "0.15"
+muda = "0.17"
+png = "0.18.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rfd = "0.17"
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1"
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen"] }
+toml.workspace = true
+tray-icon = "0.21"
+un-motion-interfaces = { path = "../../crates/un-motion-interfaces" }
+un-motion-profile-schema = { path = "../../crates/un-motion-profile-schema" }
+un-motion-record = { path = "../../crates/un-motion-record" }
+un-packagemanager = { workspace = true }
+un-artdesign-theme = "=0.4.0"
+unuit = { workspace = true, features = ["layout", "input", "theme", "motion"] }
+unuit-ui = { workspace = true, features = ["forms", "clipboard", "system-fonts", "i18n-toml", "expressive"] }
+winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+un-motion-input-webcam-directshow = { path = "../../crates/un-motion-input-webcam-directshow" }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

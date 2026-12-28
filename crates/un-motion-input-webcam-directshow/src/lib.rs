@@ -1,8 +1,12 @@
-#[cfg(windows)]
-use std::sync::{Mutex, OnceLock};
+mod exposure;
+mod keeper;
+
+pub use exposure::{Exposure, exposure};
+pub use keeper::{SharedCamera, close_idle_cameras};
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use un_motion_interfaces::{ImageFrame, ImageFrameMetadata, ImageInputSource, PixelFormat, TimestampBasis};
+use un_motion_interfaces::{ImageFrame, ImageFrameMetadata, PixelFormat, TimestampBasis};
 
 const MAX_RGB_FRAME_DIMENSION: u32 = 16_384;
 const MAX_RGB_FRAME_BYTES: usize = 128 * 1024 * 1024;
@@ -131,18 +135,19 @@ impl WebcamCaptureBackend for DirectShowWebcamBackend {
 	fn capture_next_image(&mut self, device_id: &str) -> anyhow::Result<Option<ImageFrame>> {
 		#[cfg(windows)]
 		{
+			// Resolve an index, name or default once per session. Re-enumerating COM
+			// monikers on every frame can also silently retarget a hot-plugged camera.
+			if let Some(active) = &mut self.active
+				&& active.selector == device_id
+			{
+				return active.capture_next_image();
+			}
 			let device = self.resolve_device(device_id)?;
-			let active = match self.active.as_mut() {
-				Some(active) if active.device_id == device.id && active.config == self.config => active,
-				_ => {
-					self.release_active_to_cache();
-					self.active = take_cached_capture(&device.id, &self.config);
-					if self.active.is_none() {
-						self.active = Some(ActiveDirectShowCapture::open(device, self.config.clone())?);
-					}
-					self.active.as_mut().expect("active capture was just opened")
-				}
-			};
+			self.active = None;
+			let active = self
+				.active
+				.insert(ActiveDirectShowCapture::open(device, device_id, self.config.clone())?);
+			// Wait for the first frame while starting the device.
 			active.capture_next_image()
 		}
 		#[cfg(not(windows))]
@@ -153,7 +158,8 @@ impl WebcamCaptureBackend for DirectShowWebcamBackend {
 	}
 
 	fn observed_source_fps(&self) -> Option<f32> {
-		self.active_fps().or_else(|| self.active_observed_source_fps())
+		// 暗い所では、取り決めた速さより遅く届く。数えた方を先に見る。
+		self.active_observed_source_fps().or_else(|| self.active_fps())
 	}
 }
 
@@ -170,7 +176,7 @@ impl DirectShowWebcamBackend {
 		if self.config != config {
 			#[cfg(windows)]
 			{
-				self.release_active_to_cache();
+				self.active = None;
 			}
 			self.config = config;
 		}
@@ -178,6 +184,17 @@ impl DirectShowWebcamBackend {
 
 	pub fn capture_config(&self) -> &DirectShowCaptureConfig {
 		&self.config
+	}
+
+	pub(crate) fn active_device_name(&self) -> Option<String> {
+		#[cfg(windows)]
+		{
+			self.active.as_ref().map(|active| active.device_name.clone())
+		}
+		#[cfg(not(windows))]
+		{
+			None
+		}
 	}
 
 	pub fn active_format_label(&self) -> Option<String> {
@@ -246,14 +263,7 @@ impl DirectShowWebcamBackend {
 		if device_id.trim().is_empty() {
 			return Ok(devices[0].clone());
 		}
-		if let Some(device) = devices.iter().find(|device| device.id == device_id) {
-			return Ok(device.clone());
-		}
-		let needle = comparable_label(device_id);
-		if let Some(device) = devices.iter().find(|device| {
-			let name = comparable_label(&device.name);
-			!needle.is_empty() && (name == needle || name.contains(&needle) || needle.contains(&name))
-		}) {
+		if let Some(device) = find_device(&devices, |device| device, device_id) {
 			return Ok(device.clone());
 		}
 		anyhow::bail!(
@@ -265,24 +275,11 @@ impl DirectShowWebcamBackend {
 				.join(", ")
 		);
 	}
-
-	#[cfg(windows)]
-	fn release_active_to_cache(&mut self) {
-		if let Some(active) = self.active.take() {
-			store_cached_capture(active);
-		}
-	}
-}
-
-#[cfg(windows)]
-impl Drop for DirectShowWebcamBackend {
-	fn drop(&mut self) {
-		self.release_active_to_cache();
-	}
 }
 
 #[cfg(windows)]
 struct ActiveDirectShowCapture {
+	selector: String,
 	device_id: String,
 	device_name: String,
 	config: DirectShowCaptureConfig,
@@ -297,6 +294,8 @@ struct ActiveDirectShowCapture {
 	last_delivered_height: Option<u32>,
 	resize_x_map_source_width: Option<u32>,
 	resize_x_map: Vec<usize>,
+	/// `provider` より後に片付くよう、最後に置く。
+	_com: ComGuard,
 }
 
 #[cfg(windows)]
@@ -321,19 +320,19 @@ struct DirectShowCaptureStats {
 	last_consumer_timestamp_ns: Option<u64>,
 	last_source_timestamp_ns: Option<u64>,
 	last_frame_index: Option<u64>,
-	observed_consumer_fps: Option<f32>,
 	observed_consumer_interval_ms: Option<f32>,
-	observed_source_fps: Option<f32>,
 	observed_source_interval_ms: Option<f32>,
 	observed_frame_index_delta: Option<u64>,
 }
 
 #[cfg(windows)]
 impl ActiveDirectShowCapture {
-	fn open(device: WebcamDeviceInfo, config: DirectShowCaptureConfig) -> anyhow::Result<Self> {
+	fn open(device: WebcamDeviceInfo, selector: &str, config: DirectShowCaptureConfig) -> anyhow::Result<Self> {
 		if std::env::var_os("UN_MOTION_CCAP_VERBOSE").is_some() {
 			ccap::Utils::set_log_level(ccap::LogLevel::Verbose);
 		}
+		// ccap は COM の準備をプロセスで1回しか行わない。別のスレッドで開き直す時に備え、ここで毎回行う。
+		let com = ComGuard::new();
 		let mut provider = ccap::Provider::with_device_name_and_extra_info(&device.name, Some("dshow"))?;
 		let requested_label = config.requested_label();
 		let _ = provider.stop_capture();
@@ -421,6 +420,7 @@ impl ActiveDirectShowCapture {
 			"DirectShow capture opened",
 		);
 		Ok(Self {
+			selector: selector.to_owned(),
 			device_id: device.id,
 			device_name: device.name,
 			config,
@@ -435,6 +435,7 @@ impl ActiveDirectShowCapture {
 			last_delivered_height: None,
 			resize_x_map_source_width: None,
 			resize_x_map: Vec::new(),
+			_com: com,
 		})
 	}
 
@@ -490,7 +491,7 @@ impl ActiveDirectShowCapture {
 	}
 
 	fn observed_consumer_fps(&self) -> Option<f32> {
-		self.stats.observed_consumer_fps
+		self.stats.observed_consumer_interval_ms.map(fps_from_interval)
 	}
 
 	fn observed_consumer_interval_ms(&self) -> Option<f32> {
@@ -498,7 +499,7 @@ impl ActiveDirectShowCapture {
 	}
 
 	fn observed_source_fps(&self) -> Option<f32> {
-		self.stats.observed_source_fps
+		self.stats.observed_source_interval_ms.map(fps_from_interval)
 	}
 
 	fn observe_frame_sample(&mut self, pending: &PendingDirectShowFrame<'_>) {
@@ -507,7 +508,6 @@ impl ActiveDirectShowCapture {
 			if interval_ms > 0.0 {
 				self.stats.observed_consumer_interval_ms =
 					Some(smooth_optional_metric(self.stats.observed_consumer_interval_ms, interval_ms));
-				self.stats.observed_consumer_fps = Some(smooth_optional_metric(self.stats.observed_consumer_fps, 1000.0 / interval_ms));
 			}
 		}
 		if let (Some(previous_timestamp), Some(previous_index)) = (self.stats.last_source_timestamp_ns, self.stats.last_frame_index)
@@ -517,12 +517,10 @@ impl ActiveDirectShowCapture {
 			let interval_ms = (pending.frame_timestamp_ns - previous_timestamp) as f32 / 1_000_000.0;
 			let frame_delta = pending.frame_index - previous_index;
 			if interval_ms > 0.0 && frame_delta > 0 {
-				let source_fps = frame_delta as f32 * 1000.0 / interval_ms;
 				self.stats.observed_source_interval_ms = Some(smooth_optional_metric(
 					self.stats.observed_source_interval_ms,
 					interval_ms / frame_delta as f32,
 				));
-				self.stats.observed_source_fps = Some(smooth_optional_metric(self.stats.observed_source_fps, source_fps));
 				self.stats.observed_frame_index_delta = Some(frame_delta);
 			}
 		}
@@ -532,9 +530,9 @@ impl ActiveDirectShowCapture {
 				device_id = %self.device_id,
 				requested = %self.config.requested_label(),
 				actual = %self.format_label(),
-				consumer_fps = ?self.stats.observed_consumer_fps,
+				consumer_fps = ?self.observed_consumer_fps(),
 				consumer_interval_ms = ?self.stats.observed_consumer_interval_ms,
-				source_fps = ?self.stats.observed_source_fps,
+				source_fps = ?self.observed_source_fps(),
 				source_interval_ms = ?self.stats.observed_source_interval_ms,
 				frame_index_delta = ?self.stats.observed_frame_index_delta,
 				"DirectShow capture observed timing",
@@ -637,37 +635,6 @@ impl Drop for ActiveDirectShowCapture {
 }
 
 #[cfg(windows)]
-static DIRECTSHOW_CAPTURE_CACHE: OnceLock<Mutex<Option<ActiveDirectShowCapture>>> = OnceLock::new();
-
-#[cfg(windows)]
-fn directshow_capture_cache() -> &'static Mutex<Option<ActiveDirectShowCapture>> {
-	DIRECTSHOW_CAPTURE_CACHE.get_or_init(|| Mutex::new(None))
-}
-
-#[cfg(windows)]
-fn take_cached_capture(device_id: &str, config: &DirectShowCaptureConfig) -> Option<ActiveDirectShowCapture> {
-	let mut cached = directshow_capture_cache().lock().ok()?;
-	let matches = cached
-		.as_ref()
-		.is_some_and(|active| active.device_id == device_id && active.config == *config);
-	if matches {
-		cached.take()
-	} else {
-		let stale = cached.take();
-		drop(stale);
-		None
-	}
-}
-
-#[cfg(windows)]
-fn store_cached_capture(active: ActiveDirectShowCapture) {
-	if let Ok(mut cached) = directshow_capture_cache().lock() {
-		let previous = cached.replace(active);
-		drop(previous);
-	}
-}
-
-#[cfg(windows)]
 fn pending_frame_from_ccap_frame(frame: &ccap::VideoFrame) -> anyhow::Result<PendingDirectShowFrame<'_>> {
 	let info = frame.info()?;
 	let Some(src) = info.data_planes[0] else {
@@ -692,6 +659,13 @@ fn pending_frame_from_ccap_frame(frame: &ccap::VideoFrame) -> anyhow::Result<Pen
 		frame_index: info.frame_index,
 		data: src,
 	})
+}
+
+// DirectShow can deliver frames in bursts. Average time per frame first:
+// averaging reciprocal intervals biases the rate toward short gaps.
+#[cfg(windows)]
+fn fps_from_interval(interval_ms: f32) -> f32 {
+	1000.0 / interval_ms
 }
 
 #[cfg(windows)]
@@ -728,6 +702,9 @@ fn is_packed_rgb_frame(pixel_format: ccap::PixelFormat) -> bool {
 
 #[cfg(windows)]
 fn maybe_dump_rgb_frame(device_id: &str, requested: &str, actual: &str, sequence: u64, width: u32, height: u32, data: &[u8]) {
+	if !cfg!(feature = "diagnostic-images") {
+		return;
+	}
 	let Ok(dir) = std::env::var("UN_MOTION_DIRECTSHOW_DUMP_FRAME_DIR") else {
 		return;
 	};
@@ -1175,35 +1152,11 @@ pub fn list_directshow_capture_formats(device_id_or_name: &str) -> anyhow::Resul
 	directshow_capture_formats(device_id_or_name)
 }
 
-/// DirectShow video capture デバイスの一覧を返す Supervisor GUI 向け公開 API。
+/// DirectShow video capture デバイスの一覧を返すアプリの窓向け公開 API。
 /// GUI から呼んで Camera device dropdown を構築する用途。Windows 以外では
 /// 空の `Vec` を返す (`directshow_devices()` の非 Windows 実装に従う)。
 pub fn list_directshow_devices() -> anyhow::Result<Vec<WebcamDeviceInfo>> {
 	directshow_devices()
-}
-
-pub struct WebcamImageInputSource<B: WebcamCaptureBackend> {
-	backend: B,
-	device_id: String,
-}
-
-impl<B: WebcamCaptureBackend> WebcamImageInputSource<B> {
-	pub fn new(backend: B, device_id: impl Into<String>) -> Self {
-		Self {
-			backend,
-			device_id: device_id.into(),
-		}
-	}
-}
-
-impl<B: WebcamCaptureBackend> ImageInputSource for WebcamImageInputSource<B> {
-	fn next_image_frame(&mut self) -> anyhow::Result<Option<ImageFrame>> {
-		self.backend.capture_next_image(&self.device_id)
-	}
-
-	fn observed_source_fps(&self) -> Option<f32> {
-		self.backend.observed_source_fps()
-	}
 }
 
 #[cfg(windows)]
@@ -1308,7 +1261,8 @@ struct DirectShowDeviceEntry {
 
 #[cfg(windows)]
 struct ComGuard {
-	initialized: bool,
+	/// 準備したスレッド。片付けは、同じスレッドでだけ行える。
+	thread: Option<std::thread::ThreadId>,
 }
 
 #[cfg(windows)]
@@ -1316,7 +1270,8 @@ impl ComGuard {
 	fn new() -> Self {
 		use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
 		Self {
-			initialized: unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok() },
+			thread: unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok() }
+				.then(|| std::thread::current().id()),
 		}
 	}
 }
@@ -1324,7 +1279,7 @@ impl ComGuard {
 #[cfg(windows)]
 impl Drop for ComGuard {
 	fn drop(&mut self) {
-		if self.initialized {
+		if self.thread == Some(std::thread::current().id()) {
 			unsafe {
 				windows::Win32::System::Com::CoUninitialize();
 			}
@@ -1377,26 +1332,8 @@ fn resolve_directshow_device_entry<'a>(
 	if entries.is_empty() {
 		anyhow::bail!("no DirectShow webcam devices found");
 	}
-	let selected = device_id_or_name.split(':').next().unwrap_or(device_id_or_name);
-	if let Some(entry) = entries
-		.iter()
-		.find(|entry| entry.device.id == selected || entry.device.id == device_id_or_name)
-	{
+	if let Some(entry) = find_device(entries, |entry| &entry.device, device_id_or_name) {
 		return Ok(entry);
-	}
-	let label = device_id_or_name
-		.split_once(':')
-		.map(|(_, label)| label)
-		.unwrap_or(device_id_or_name);
-	let needle = comparable_label(label);
-	if let Some(entry) = entries.iter().find(|entry| {
-		let name = comparable_label(&entry.device.name);
-		!needle.is_empty() && (name == needle || name.contains(&needle) || needle.contains(&name))
-	}) {
-		return Ok(entry);
-	}
-	if entries.len() == 1 {
-		return Ok(&entries[0]);
 	}
 	anyhow::bail!("DirectShow webcam not found: {device_id_or_name}");
 }
@@ -1534,10 +1471,38 @@ fn directshow_capture_formats(_device_id_or_name: &str) -> anyhow::Result<Vec<Di
 	Ok(Vec::new())
 }
 
+/// `番号`・`番号:名前`・`名前` のどれかで探す。番号は抜き差しで変わるので、名前が書いてあれば名前を信じる。
+fn find_device<'a, T>(all: &'a [T], device: impl Fn(&T) -> &WebcamDeviceInfo, selector: &str) -> Option<&'a T> {
+	let selector = selector.trim();
+	let (id, name) = match selector.split_once(':') {
+		Some((id, name)) if is_device_number(id) => (id, name.trim()),
+		_ if is_device_number(selector) => return all.iter().find(|item| device(item).id == selector),
+		_ => ("", selector),
+	};
+	let same = |item: &&T| device(item).name.trim() == name;
+	let needle = comparable_label(name);
+	let alike = |item: &&T| !needle.is_empty() && comparable_label(&device(item).name).contains(&needle);
+	// 同じ名前の物が2台あれば、番号で選ぶ。
+	all.iter()
+		.find(|item| device(item).id == id && same(item))
+		.or_else(|| all.iter().find(same))
+		.or_else(|| {
+			all.iter()
+				.find(|item| !needle.is_empty() && comparable_label(&device(item).name) == needle)
+		})
+		.or_else(|| all.iter().find(alike))
+}
+
+fn is_device_number(value: &str) -> bool {
+	value
+		.strip_prefix("dshow")
+		.is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn comparable_label(value: &str) -> String {
 	value
 		.chars()
-		.filter(|ch| ch.is_ascii_alphanumeric())
+		.filter(|ch| ch.is_alphanumeric())
 		.flat_map(char::to_lowercase)
 		.collect()
 }
@@ -1552,6 +1517,35 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn a_camera_is_found_by_name_after_its_number_moved() {
+		let all = ["Cam", "Cam Pro", "会議用カメラ"]
+			.iter()
+			.enumerate()
+			.map(|(n, name)| WebcamDeviceInfo {
+				id: format!("dshow{n}"),
+				name: (*name).into(),
+			});
+		let all: Vec<_> = all.collect();
+		let find = |selector: &str| find_device(&all, |d| d, selector).map(|d| d.name.as_str());
+		assert_eq!(find("dshow1"), Some("Cam Pro"));
+		assert_eq!(find("dshow0:Cam Pro"), Some("Cam Pro"));
+		assert_eq!(find("dshow1:会議用カメラ"), Some("会議用カメラ"));
+		assert_eq!(find("cam-pro"), Some("Cam Pro"));
+		assert_eq!((find("dshow0:Webcam X"), find("dshow9")), (None, None));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn bursty_delivery_reports_the_rate_of_the_smoothed_interval() {
+		let mut interval = None;
+		for dt in [16.0, 2.0, 15.333333].into_iter().cycle().take(240) {
+			interval = Some(super::smooth_optional_metric(interval, dt));
+		}
+		let fps = super::fps_from_interval(interval.unwrap());
+		assert!((86.0..94.0).contains(&fps), "{fps}");
+	}
+
 	use super::*;
 
 	#[test]

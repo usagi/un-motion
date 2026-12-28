@@ -1,9 +1,15 @@
-use un_motion_engine_mediapipe_types::MediaPipeRawOutput;
 use un_motion_frame::{
-	BodyMotion, BoneSample, CoordinateSpace, ExpressionSample, FaceMotion, Finger, FingerPose, HandMotion, HumanoidBone, HumanoidPose,
-	LengthUnit, MotionSignal, MotionSignalValue, MotionSourceInfo, MotionSourceKind, Quatf, SampleState, TimestampBasis, TrackingState,
-	TransformSample, UNMotionFrame,
+	Absence, BodyMotion, BoneSample, CoordinateSpace, ExpressionSample, EyeMotion, FaceMotion, Finger, FingerPose, GazeSample, HandMotion,
+	HumanoidBone, HumanoidPose, LengthUnit, MotionSignal, MotionSignalValue, MotionSourceInfo, MotionSourceKind, PartInfo, Quatf,
+	SampleState, TimestampBasis, TrackingState, TransformSample, UNMotionFrame, Vec3f,
 };
+mod face_fit;
+mod lean;
+mod rest;
+mod sign;
+
+pub use face_fit::{FACE_STEPS, FaceFit, FaceMeasure, FaceSample, face_scores};
+
 use un_motion_interfaces::{FrameProcessor, ImageFrame};
 use un_motion_mediapipe_native::{
 	FACE_LANDMARK_COUNT, HAND_LANDMARK_COUNT, MAX_HANDS, NativeFace, NativeHand, NativeHands, NativeMediaPipeOutput, NativePose,
@@ -31,6 +37,7 @@ pub struct MediaPipePostProcessConfig {
 	pub display_name: String,
 	pub rules: MediaPipePostProcessRules,
 	pub face_pose_model: Option<FacePoseModelConfig>,
+	pub face_fit: FaceFit,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,20 +54,19 @@ pub struct MediaPipePostProcessRules {
 	pub limit_rotation_jumps: bool,
 	pub head_source_switch_blend: bool,
 	pub lost_signal_behavior: String,
-	pub lost_signal_rest_pose_blend: f32,
 	pub lost_signal_hold_seconds: f32,
 	pub lost_signal_head_behavior: String,
-	pub lost_signal_head_rest_pose_blend: f32,
 	pub lost_signal_head_hold_seconds: f32,
 	pub lost_signal_hands_behavior: String,
-	pub lost_signal_hands_rest_pose_blend: f32,
 	pub lost_signal_hands_hold_seconds: f32,
 	pub lost_signal_arms_behavior: String,
-	pub lost_signal_arms_rest_pose_blend: f32,
 	pub lost_signal_arms_hold_seconds: f32,
 	pub lost_signal_recovery_seconds: f32,
+	/// 乗り出しの大きさ。0 なら、その場から動かない。
+	pub lean_scale: f32,
+	/// ハートや拍手などの合図を見分けて添える。
+	pub signs: bool,
 	pub head_from_pose: bool,
-	pub head_from_face_matrix: bool,
 	pub head_reconcile: bool,
 	pub neutral_eye_fallback: bool,
 	pub hand_camera_target: bool,
@@ -82,20 +88,17 @@ impl Default for MediaPipePostProcessRules {
 			limit_rotation_jumps: true,
 			head_source_switch_blend: true,
 			lost_signal_behavior: "rest-pose".to_string(),
-			lost_signal_rest_pose_blend: 0.3,
 			lost_signal_hold_seconds: 8.2,
 			lost_signal_head_behavior: "hold".to_string(),
-			lost_signal_head_rest_pose_blend: 0.3,
 			lost_signal_head_hold_seconds: 8.2,
 			lost_signal_hands_behavior: "rest-pose".to_string(),
-			lost_signal_hands_rest_pose_blend: 0.3,
 			lost_signal_hands_hold_seconds: 8.2,
 			lost_signal_arms_behavior: "rest-pose".to_string(),
-			lost_signal_arms_rest_pose_blend: 0.3,
 			lost_signal_arms_hold_seconds: 8.2,
 			lost_signal_recovery_seconds: 0.25,
+			lean_scale: 1.0,
+			signs: true,
 			head_from_pose: true,
-			head_from_face_matrix: true,
 			head_reconcile: true,
 			neutral_eye_fallback: true,
 			hand_camera_target: true,
@@ -131,7 +134,138 @@ impl Default for MediaPipePostProcessConfig {
 			display_name: "MediaPipe Native".to_string(),
 			rules: MediaPipePostProcessRules::default(),
 			face_pose_model: None,
+			face_fit: FaceFit::default(),
 		}
+	}
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArmAnchor {
+	offset: Point3,
+	length: f32,
+	at_ns: u64,
+	velocity: Option<Point3>,
+}
+
+// Image-space evidence, in capture order (before output mirroring).
+#[derive(Clone, Debug, Default)]
+struct ArmHistory {
+	last_tracked_ns: Option<u64>,
+	missing: bool,
+	last_ns: Option<u64>,
+	confirmed: Option<ArmAnchor>,
+	suspect: Option<Point3>,
+}
+
+impl ArmHistory {
+	fn continuing(&self, now: u64) -> bool {
+		self.last_tracked_ns.is_some_and(|last| now > last && now - last <= 150_000_000)
+	}
+
+	// Track image-side observations before mirroring. The hand IK fallback
+	// must never reset pose recovery on its own.
+	fn accept_pose(
+		&mut self,
+		pose: &NativePose,
+		index: usize,
+		config: &MediaPipePostProcessConfig,
+		timestamp_ns: u64,
+		quality: &mut ObservationQuality,
+		hand: bool,
+	) -> bool {
+		if self.reject_jump(pose, index, config, timestamp_ns, quality.is_tracked(), hand) {
+			*quality = ObservationQuality::new(0.0, "wrist_jump_on_hand_loss");
+		}
+		let was_missing = self.missing;
+		self.missing = !quality.is_tracked();
+		if was_missing && !self.missing && !hand && quality.score < 0.65 {
+			*quality = ObservationQuality::new(0.0, "confirming");
+		}
+		self.last_tracked_ns = quality.is_tracked().then_some(timestamp_ns);
+		quality.is_tracked()
+	}
+
+	fn reject_jump(
+		&mut self,
+		pose: &NativePose,
+		side: usize,
+		config: &MediaPipePostProcessConfig,
+		now: u64,
+		measured: bool,
+		hand: bool,
+	) -> bool {
+		// Never compare different capture runs or a sparse pair of observations.
+		if self.last_ns.is_some_and(|prev| now < prev || now - prev > 150_000_000) || !config.hands_enabled {
+			self.confirmed = None;
+			self.suspect = None;
+		}
+		if !config.hands_enabled || !measured {
+			if hand {
+				self.confirmed = None;
+				self.suspect = None;
+			}
+			return false;
+		}
+		let adjacent = self.last_ns.is_some_and(|last| self.confirmed.is_some_and(|a| a.at_ns == last));
+		self.last_ns = Some(now);
+		let [shoulder, elbow, wrist] = [11, 13, 15].map(|i| {
+			let p = pose.landmarks[i + side];
+			Point3 {
+				x: p.x * config.input_width as f32,
+				y: p.y * config.input_height as f32,
+				z: 0.0,
+			}
+		});
+		let offset = sub3(wrist, shoulder);
+		if hand {
+			let length = distance3d(shoulder, elbow) + distance3d(elbow, wrist);
+			let velocity = self.confirmed.and_then(|prev| {
+				let dt = now - prev.at_ns;
+				// Only adjacent, corroborated measurements can establish a sweep.
+				(adjacent && self.suspect.is_none() && (5_000_000..=100_000_000).contains(&dt))
+					.then(|| scale3(sub3(offset, prev.offset), 1.0 / dt as f32))
+			});
+			self.confirmed = Some(ArmAnchor {
+				offset,
+				length,
+				at_ns: now,
+				velocity,
+			});
+			self.suspect = None;
+			return false;
+		}
+		let Some(ArmAnchor {
+			offset: origin,
+			length,
+			at_ns: at,
+			velocity,
+		}) = self.confirmed
+		else {
+			return false;
+		};
+		// A hand detector alone cannot veto a visible arm. Look for a simultaneous
+		// discontinuity, relative to the last corroborated projected arm span.
+		let delta = distance3d(offset, origin);
+		if let Some(suspect) = self.suspect {
+			// Release when the wrist returns or the pose moves on independently.
+			if delta > length * 0.10 && distance3d(offset, suspect) < length * 0.35 {
+				return true;
+			}
+			self.suspect = None;
+			self.confirmed = None;
+		} else if now - at <= 100_000_000 && length > config.input_height.min(config.input_width) as f32 * 0.05 && delta > length * 0.16 {
+			// Test the prediction only as evidence. Never emit an extrapolated wrist.
+			if let Some(v) = velocity {
+				let expected = add3(origin, scale3(v, (now - at) as f32));
+				if distance3d(offset, expected) < length * 0.10 {
+					self.confirmed = None;
+					return false;
+				}
+			}
+			self.suspect = Some(offset);
+			return true;
+		}
+		false
 	}
 }
 
@@ -139,7 +273,10 @@ impl Default for MediaPipePostProcessConfig {
 pub struct MediaPipePostProcessor {
 	pub config: MediaPipePostProcessConfig,
 	stabilizer: MotionStabilizer,
+	arm_history: [ArmHistory; 2],
 	pose_head_calibration: PoseHeadCalibration,
+	lean: lean::Lean,
+	signs: sign::Signs,
 }
 
 impl MediaPipePostProcessor {
@@ -147,7 +284,10 @@ impl MediaPipePostProcessor {
 		Self {
 			config,
 			stabilizer: MotionStabilizer::default(),
+			arm_history: Default::default(),
 			pose_head_calibration: PoseHeadCalibration::default(),
+			lean: lean::Lean::default(),
+			signs: sign::Signs::default(),
 		}
 	}
 
@@ -161,9 +301,12 @@ impl MediaPipePostProcessor {
 		capture_timestamp_ns: u64,
 		native: &NativeMediaPipeOutput,
 	) -> UNMotionFrame {
-		let observation_quality = mediapipe_observation_qualities(native, &self.config);
-		let (pose, hands, face) = primary_native_parts(native);
-		let mut signals = native_mediapipe_signals_base(pose, &hands, face, &self.config, false);
+		let NativeMediaPipeOutput { pose, hands, face } = native;
+		let (mut signals, mut observation_quality) =
+			native_mediapipe_signals_base(pose, hands, face, &self.config, false, &mut self.arm_history, capture_timestamp_ns);
+		if self.config.mirror_mode == "swap-sides" {
+			observation_quality.arms.swap(0, 1);
+		}
 		let pose_head_note = self.pose_head_calibration.apply(&mut signals, pose, face, &self.config);
 		signals = apply_tracking_transforms(signals, &self.config);
 		let mut frame = UNMotionFrame::new(output_sequence);
@@ -199,25 +342,74 @@ impl MediaPipePostProcessor {
 		frame.signals = signals;
 		frame.body = signal_body_motion_from_signals(&frame.signals);
 		frame.face = signal_face_motion_from_signals(&frame.signals);
-		let (left_hand, right_hand) = native_hand_motions(native, &self.config);
+		let (left_hand, right_hand) = native_hand_motions(hands, &self.config);
 		frame.left_hand = left_hand;
 		frame.right_hand = right_hand;
 		if self.config.rules.anatomical_constraints {
 			apply_anatomical_constraints(&mut frame);
 		}
 		self.stabilizer.apply(&mut frame, &observation_quality, &self.config.rules);
+		self.apply_lean(&mut frame, face, capture_timestamp_ns);
+		describe_gaze(&mut frame, native, &self.config);
+		describe_missing_parts(&mut frame, native);
+		if self.config.rules.signs {
+			let aspect = self.config.input_width as f32 / self.config.input_height.max(1) as f32;
+			self.signs.update(native, aspect, capture_timestamp_ns);
+			frame.metadata.extensions.push(self.signs.extension());
+		}
 		frame.metadata.notes.push(observation_quality.summary_note());
 		if let Some(note) = pose_head_note {
 			frame.metadata.notes.push(note);
 		}
-		let (_, _, primary_face) = primary_native_parts(native);
-		if let Some(metrics) = face_landmark_metrics(primary_face) {
+		if let Some(metrics) = face_landmark_metrics(face) {
 			frame.metadata.notes.push(format!(
 				"mediapipe.face_metrics noseDropEyeMouth={:.6} yaw={:.6} roll={:.6} confidence={:.6}",
 				metrics.nose_drop_eye_mouth, metrics.yaw, metrics.roll, metrics.confidence
 			));
 		}
 		frame
+	}
+
+	/// 頭が座り位置から動いた分を、体全体の位置として添える。
+	fn apply_lean(&mut self, frame: &mut UNMotionFrame, face: &NativeFace, timestamp_ns: u64) {
+		let rules = &self.config.rules;
+		let waits = rules.hold_lost_landmarks
+			&& lost_signal_behavior(lost_signal_part_behavior(rules, LostSignalPart::Head)) == LostSignalBehavior::Hold;
+		let wait_ns = if waits {
+			lost_signal_part_hold_ns(rules, LostSignalPart::Head)
+		} else {
+			0
+		};
+		let size = (self.config.input_width, self.config.input_height);
+		let Some([right, front]) = self
+			.lean
+			.update(face, size, self.config.camera_diagonal_view_angle_deg, timestamp_ns, wait_ns)
+		else {
+			return;
+		};
+		// 頭も腕も送らなくなった後でも、0 へ戻り終えるまでは位置だけを送る。
+		let body = frame.body.get_or_insert_with(|| BodyMotion {
+			tracking_state: TrackingState::Recovering,
+			confidence: 0.0,
+			humanoid: None,
+		});
+		let humanoid = body.humanoid.get_or_insert_with(|| HumanoidPose {
+			root: None,
+			bones: Vec::new(),
+		});
+		let right = if self.config.mirror_mode == "normal" { right } else { -right };
+		humanoid.root = Some(TransformSample {
+			translation: Some(Vec3f {
+				x: right * rules.lean_scale,
+				y: 0.0,
+				z: front * rules.lean_scale,
+			}),
+			rotation: None,
+			scale: None,
+			linear_velocity: None,
+			angular_velocity: None,
+		});
+		frame.header.length_unit = LengthUnit::ShoulderWidth;
 	}
 
 	pub fn native_raw_passthrough_frame(
@@ -246,115 +438,48 @@ impl MediaPipePostProcessor {
 	}
 }
 
-#[cfg(test)]
-fn fixed_name_bytes(value: &str) -> [u8; un_motion_mediapipe_native::BLENDSHAPE_NAME_BYTES] {
-	let mut bytes = [0_u8; un_motion_mediapipe_native::BLENDSHAPE_NAME_BYTES];
-	let src = value.as_bytes();
-	let len = src.len().min(un_motion_mediapipe_native::BLENDSHAPE_NAME_BYTES.saturating_sub(1));
-	bytes[..len].copy_from_slice(&src[..len]);
-	bytes
-}
-
 impl FrameProcessor<(&ImageFrame, &NativeMediaPipeOutput), UNMotionFrame> for MediaPipePostProcessor {
 	fn process(&mut self, input: (&ImageFrame, &NativeMediaPipeOutput)) -> anyhow::Result<UNMotionFrame> {
 		Ok(self.process_native_output(input.0, input.1))
 	}
 }
 
-impl FrameProcessor<(&ImageFrame, &MediaPipeRawOutput), UNMotionFrame> for MediaPipePostProcessor {
-	fn process(&mut self, input: (&ImageFrame, &MediaPipeRawOutput)) -> anyhow::Result<UNMotionFrame> {
-		match input.1 {
-			MediaPipeRawOutput::Native(native) => Ok(self.process_native_output(input.0, native)),
-			MediaPipeRawOutput::Empty => Ok(self.native_raw_passthrough_frame(
-				input.0.metadata.sequence,
-				input.0.metadata.capture_timestamp_ns,
-				&NativeMediaPipeOutput::default(),
-			)),
-		}
-	}
-}
-
 pub fn native_mediapipe_output_signals(native: &NativeMediaPipeOutput, config: &MediaPipePostProcessConfig) -> Vec<MotionSignal> {
-	if native.holistic.pose.landmark_count > 0
-		|| native.holistic.left_hand.landmark_count > 0
-		|| native.holistic.right_hand.landmark_count > 0
-		|| native.holistic.face.landmark_count > 0
-		|| native.holistic.face.blendshape_count > 0
-	{
-		let mut hands = NativeHands::default();
-		for hand in [native.holistic.left_hand, native.holistic.right_hand] {
-			if hand.landmark_count > 0 && (hands.hand_count as usize) < hands.hands.len() {
-				hands.hands[hands.hand_count as usize] = hand;
-				hands.hand_count += 1;
-			}
-		}
-		return native_mediapipe_signals(&native.holistic.pose, &hands, &native.holistic.face, config);
-	}
 	native_mediapipe_signals(&native.pose, &native.hands, &native.face, config)
-}
-
-fn primary_native_parts(native: &NativeMediaPipeOutput) -> (&NativePose, NativeHands, &NativeFace) {
-	if native.holistic.pose.landmark_count > 0
-		|| native.holistic.left_hand.landmark_count > 0
-		|| native.holistic.right_hand.landmark_count > 0
-		|| native.holistic.face.landmark_count > 0
-		|| native.holistic.face.blendshape_count > 0
-	{
-		let mut hands = NativeHands::default();
-		for hand in [native.holistic.left_hand, native.holistic.right_hand] {
-			if hand.landmark_count > 0 && (hands.hand_count as usize) < hands.hands.len() {
-				hands.hands[hands.hand_count as usize] = hand;
-				hands.hand_count += 1;
-			}
-		}
-		return (&native.holistic.pose, hands, &native.holistic.face);
-	}
-	(&native.pose, native.hands, &native.face)
-}
-
-fn mediapipe_observation_qualities(native: &NativeMediaPipeOutput, config: &MediaPipePostProcessConfig) -> ObservationSet {
-	let (pose, hands, face) = primary_native_parts(native);
-	let left_hand = hand_observation_quality("left", &hands, config.min_landmark_confidence);
-	let right_hand = hand_observation_quality("right", &hands, config.min_landmark_confidence);
-	ObservationSet {
-		head: head_observation_quality(pose, face, config.min_landmark_confidence),
-		arms: arms_observation_quality(
-			pose,
-			config.min_landmark_confidence,
-			config.arms_ik_enabled && config.rules.arm_ik_from_hands,
-			&left_hand,
-			&right_hand,
-		),
-		left_hand,
-		right_hand,
-	}
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct ObservationSet {
 	head: ObservationQuality,
-	arms: ObservationQuality,
+	arms: [ObservationQuality; 2],
 	left_hand: ObservationQuality,
 	right_hand: ObservationQuality,
 }
 
 impl ObservationSet {
 	fn summary_note(&self) -> String {
+		// Preserve the aggregate token for existing diagnostics only.
+		let [left, right] = self.arms;
+		let best = if right.score > left.score { right } else { left };
 		format!(
-			"mediapipe.quality head={:.3}({}) arms={:.3}({}) left_hand={:.3}({}) right_hand={:.3}({})",
+			"mediapipe.quality head={:.3}({}) arms={:.3}({}) left_hand={:.3}({}) right_hand={:.3}({}) left_arm={:.3}({}) right_arm={:.3}({})",
 			self.head.score,
 			self.head.reason,
-			self.arms.score,
-			self.arms.reason,
+			best.score,
+			best.reason,
 			self.left_hand.score,
 			self.left_hand.reason,
 			self.right_hand.score,
-			self.right_hand.reason
+			self.right_hand.reason,
+			left.score,
+			left.reason,
+			right.score,
+			right.reason
 		)
 	}
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ObservationQuality {
 	score: f32,
 	reason: &'static str,
@@ -512,9 +637,7 @@ fn axis_value(signals: &[MotionSignal], name: &str) -> Option<(f32, f32)> {
 }
 
 fn face_head_signals(face: &NativeFace, config: &MediaPipePostProcessConfig) -> Vec<MotionSignal> {
-	if !(config.head_enabled || config.face_enabled)
-		|| !(face.matrix_rows >= 3 || face.matrix_cols >= 3 || face.landmark_count > 0 || face.blendshape_count > 0)
-	{
+	if !(config.head_enabled || config.face_enabled) || !(face.landmark_count > 0 || face.blendshape_count > 0) {
 		return Vec::new();
 	}
 	let mut signals = Vec::with_capacity(3);
@@ -532,6 +655,8 @@ fn replace_head_signals(signals: &mut [MotionSignal], head: Vec<MotionSignal>) {
 
 #[derive(Clone, Debug, Default)]
 struct MotionStabilizer {
+	head_jitter: HeadJitterFilter,
+	arm_sources: [Option<ArmSourceState>; 2],
 	head: Option<TimedHeadSnapshot>,
 	head_source_switch: Option<HeadSourceSwitch>,
 	left_arm: Option<TimedArmSnapshot>,
@@ -573,6 +698,100 @@ struct TimedArmSnapshot {
 	hand: Option<BoneSample>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArmSource {
+	Pose,
+	HandIk,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArmSourceState {
+	slow_interval: bool,
+	source: ArmSource,
+	last_ns: u64,
+	transition_ns: Option<u64>,
+}
+
+impl ArmSourceState {
+	// Ease only the rotation limit. Small movements pass through immediately;
+	// a single fallback result cannot spend the entire normal angular budget.
+	fn update(slot: &mut Option<Self>, quality: &ObservationQuality, now: u64) -> f32 {
+		const WINDOW_NS: u64 = 80_000_000;
+		let source = match quality.reason {
+			"pose_chain" if quality.is_tracked() => ArmSource::Pose,
+			"hand_ik" if quality.is_tracked() => ArmSource::HandIk,
+			_ => {
+				*slot = None;
+				return 1.0;
+			}
+		};
+		// Sample the speed ramp at the middle of the capture interval.
+		// A delayed sample must not apply the end speed to the entire gap.
+		// Two consecutive slow intervals distinguish ~10 fps capture from
+		// a single stall. At 2 * WINDOW_NS even the midpoint is past the ramp.
+		let dt = slot.and_then(|p| now.checked_sub(p.last_ns)).unwrap_or(0);
+		let slow_interval = (WINDOW_NS..2 * WINDOW_NS).contains(&dt);
+		let previous = slot.filter(|p| (0 < dt && dt < WINDOW_NS) || (p.slow_interval && slow_interval));
+		let transition_ns = previous.and_then(|p| if p.source != source { Some(p.last_ns) } else { p.transition_ns });
+		*slot = Some(Self {
+			slow_interval,
+			source,
+			last_ns: now,
+			transition_ns: transition_ns.filter(|start| now - *start < WINDOW_NS),
+		});
+		match (previous, transition_ns) {
+			(Some(p), Some(start)) => {
+				let elapsed = (now - start) - (now - p.last_ns) / 2;
+				(elapsed as f32 / WINDOW_NS as f32).clamp(0.25, 1.0)
+			}
+			_ => 1.0,
+		}
+	}
+}
+
+// Keep presentation smoothing out of the recovery and source-switch history.
+#[derive(Clone, Debug, Default)]
+struct HeadJitterFilter(Option<(u64, Quatf)>);
+
+impl HeadJitterFilter {
+	fn update(&mut self, now: u64, current: Quatf) -> Quatf {
+		let mut result = current;
+		if let Some((last, previous)) = self.0
+			&& let Some(dt @ 1..=159_999_999) = now.checked_sub(last)
+		{
+			let angle = quatf_angle_rad(&previous, &current);
+			let range = 4.0_f32.to_radians();
+			if angle < range {
+				let follow = smoothstep(angle / range);
+				let alpha = 1.0 - (1.0 - follow) * 85_000_000.0 / (85_000_000.0 + dt as f32);
+				result = quatf_nlerp(&previous, &current, alpha);
+			}
+		}
+		self.0 = Some((now, result));
+		result
+	}
+
+	fn apply(&mut self, frame: &mut UNMotionFrame, now: u64, enabled: bool) {
+		if enabled
+			&& let Some(q) = frame
+				.body
+				.as_mut()
+				.and_then(|b| b.humanoid.as_mut())
+				.and_then(|h| {
+					h.bones
+						.iter_mut()
+						.find(|b| b.bone == HumanoidBone::Head && b.state == SampleState::Valid)
+				})
+				.and_then(|b| b.transform.rotation.as_mut())
+		{
+			*q = self.update(now, *q);
+			sync_face_head_rotation_from_body(frame);
+		} else {
+			self.0 = None;
+		}
+	}
+}
+
 impl MotionStabilizer {
 	const SHORT_OCCLUSION_NS: u64 = 250_000_000;
 	const HEAD_SOURCE_SWITCH_BLEND_NS: u64 = 120_000_000;
@@ -586,10 +805,32 @@ impl MotionStabilizer {
 	fn apply(&mut self, frame: &mut UNMotionFrame, quality: &ObservationSet, rules: &MediaPipePostProcessRules) {
 		let timestamp_ns = frame.header.capture_timestamp_ns;
 		self.apply_head(frame, &quality.head, timestamp_ns, rules);
-		self.apply_arm(frame, &quality.arms, timestamp_ns, HandSide::Left, rules);
-		self.apply_arm(frame, &quality.arms, timestamp_ns, HandSide::Right, rules);
-		self.apply_hand(&mut frame.left_hand, &quality.left_hand, timestamp_ns, HandSide::Left, rules);
-		self.apply_hand(&mut frame.right_hand, &quality.right_hand, timestamp_ns, HandSide::Right, rules);
+		self.head_jitter.apply(
+			frame,
+			timestamp_ns,
+			rules.anatomical_constraints
+				&& rules.limit_rotation_jumps
+				&& quality.head.is_tracked()
+				&& matches!(quality.head.reason, "face_landmarks" | "pose_world"),
+		);
+		self.apply_arm(frame, &quality.arms[0], timestamp_ns, HandSide::Left, rules);
+		self.apply_arm(frame, &quality.arms[1], timestamp_ns, HandSide::Right, rules);
+		self.apply_hand(
+			&mut frame.left_hand,
+			&mut frame.parts.left_hand,
+			&quality.left_hand,
+			timestamp_ns,
+			HandSide::Left,
+			rules,
+		);
+		self.apply_hand(
+			&mut frame.right_hand,
+			&mut frame.parts.right_hand,
+			&quality.right_hand,
+			timestamp_ns,
+			HandSide::Right,
+			rules,
+		);
 	}
 
 	fn apply_head(
@@ -654,11 +895,12 @@ impl MotionStabilizer {
 		match lost_signal_behavior(lost_signal_part_behavior(rules, LostSignalPart::Head)) {
 			LostSignalBehavior::RestPose => {
 				let previous = self.head.as_ref();
-				let head = Self::rest_pose_arm_bone(
+				let head = Self::rest_pose_bone(
 					previous.and_then(|snapshot| snapshot.bone.as_ref()),
 					HumanoidBone::Head,
 					IDENTITY_QUAT_ARRAY,
 					quality.score,
+					rest::ease(previous.map_or(0, |snapshot| timestamp_ns.saturating_sub(snapshot.timestamp_ns))),
 				);
 				upsert_body_bone(frame, head.clone());
 				self.head = Some(TimedHeadSnapshot {
@@ -748,6 +990,16 @@ impl MotionStabilizer {
 		side: HandSide,
 		rules: &MediaPipePostProcessRules,
 	) {
+		let slot = &mut self.arm_sources[match side {
+			HandSide::Left => 0,
+			HandSide::Right => 1,
+		}];
+		let scale = if rules.anatomical_constraints && rules.limit_rotation_jumps && rules.ease_recovery {
+			ArmSourceState::update(slot, quality, timestamp_ns)
+		} else {
+			*slot = None;
+			1.0
+		};
 		if quality.is_tracked() {
 			let held_at = match side {
 				HandSide::Left => self.last_left_arm_hold_ns,
@@ -796,8 +1048,8 @@ impl MotionStabilizer {
 					snapshot.upper.as_ref(),
 					body_bone(frame, side.upper_arm_bone()),
 					elapsed_ns,
-					Self::ARM_MAX_ANGULAR_SPEED_RAD_PER_SEC,
-					Self::ARM_ROTATION_JUMP_SLACK_RAD,
+					Self::ARM_MAX_ANGULAR_SPEED_RAD_PER_SEC * scale,
+					Self::ARM_ROTATION_JUMP_SLACK_RAD * scale,
 				) {
 					upsert_body_bone(frame, bone);
 					limited = true;
@@ -806,8 +1058,8 @@ impl MotionStabilizer {
 					snapshot.lower.as_ref(),
 					body_bone(frame, side.lower_arm_bone()),
 					elapsed_ns,
-					Self::ARM_MAX_ANGULAR_SPEED_RAD_PER_SEC,
-					Self::ARM_ROTATION_JUMP_SLACK_RAD,
+					Self::ARM_MAX_ANGULAR_SPEED_RAD_PER_SEC * scale,
+					Self::ARM_ROTATION_JUMP_SLACK_RAD * scale,
 				) {
 					upsert_body_bone(frame, bone);
 					limited = true;
@@ -816,8 +1068,8 @@ impl MotionStabilizer {
 					snapshot.hand.as_ref(),
 					body_bone(frame, side.hand_bone()),
 					elapsed_ns,
-					Self::ARM_MAX_ANGULAR_SPEED_RAD_PER_SEC,
-					Self::ARM_ROTATION_JUMP_SLACK_RAD,
+					Self::ARM_MAX_ANGULAR_SPEED_RAD_PER_SEC * scale,
+					Self::ARM_ROTATION_JUMP_SLACK_RAD * scale,
 				) {
 					upsert_body_bone(frame, bone);
 					limited = true;
@@ -848,31 +1100,41 @@ impl MotionStabilizer {
 			}
 			return;
 		}
-		if quality.reason == "pose_chain_hands_missing" {
-			match lost_signal_behavior(lost_signal_part_behavior(rules, LostSignalPart::Arms)) {
+		// Only bridge a gap on the side with prior observations. A face-only
+		// stream must never start emitting fabricated arms.
+		let previous = match side {
+			HandSide::Left => self.left_arm.as_ref(),
+			HandSide::Right => self.right_arm.as_ref(),
+		};
+		let Some(previous) = previous else { return };
+		let elapsed = timestamp_ns.saturating_sub(previous.timestamp_ns);
+		let behavior = lost_signal_behavior(lost_signal_part_behavior(rules, LostSignalPart::Arms));
+		if behavior != LostSignalBehavior::RestPose || !rules.hold_lost_landmarks || elapsed > Self::SHORT_OCCLUSION_NS {
+			match behavior {
 				LostSignalBehavior::RestPose => {
-					let previous = match side {
-						HandSide::Left => self.left_arm.as_ref(),
-						HandSide::Right => self.right_arm.as_ref(),
-					};
-					let upper = Self::rest_pose_arm_bone(
-						previous.and_then(|snapshot| snapshot.upper.as_ref()),
-						side.upper_arm_bone(),
-						rest_pose_upper_arm_rotation(side, lost_signal_part_rest_pose_blend(rules, LostSignalPart::Arms)),
-						quality.score,
-					);
-					let lower = Self::rest_pose_arm_bone(
-						previous.and_then(|snapshot| snapshot.lower.as_ref()),
-						side.lower_arm_bone(),
-						IDENTITY_QUAT_ARRAY,
-						quality.score,
-					);
-					let hand = Self::rest_pose_arm_bone(None, side.hand_bone(), IDENTITY_QUAT_ARRAY, quality.score);
+					let moved_ns = match side {
+						HandSide::Left => self.last_left_arm_hold_ns,
+						HandSide::Right => self.last_right_arm_hold_ns,
+					}
+					.map_or(previous.timestamp_ns, |at| at.max(previous.timestamp_ns));
+					let alpha = rest::ease(timestamp_ns.saturating_sub(moved_ns));
+					let place = rest::Place::named(lost_signal_part_behavior(rules, LostSignalPart::Arms));
+					let [upper, lower, hand] = [
+						(&previous.upper, side.upper_arm_bone()),
+						(&previous.lower, side.lower_arm_bone()),
+						(&previous.hand, side.hand_bone()),
+					]
+					.into_iter()
+					.zip(place.arm(side))
+					.map(|((from, bone), to)| Self::rest_pose_bone(from.as_ref(), bone, to, quality.score, alpha))
+					.collect::<Vec<_>>()
+					.try_into()
+					.expect("three bones");
 					upsert_body_bone(frame, upper.clone());
 					upsert_body_bone(frame, lower.clone());
 					upsert_body_bone(frame, hand.clone());
 					let rest_pose_snapshot = TimedArmSnapshot {
-						timestamp_ns,
+						timestamp_ns: previous.timestamp_ns,
 						upper: Some(upper),
 						lower: Some(lower),
 						hand: Some(hand),
@@ -880,51 +1142,23 @@ impl MotionStabilizer {
 					match side {
 						HandSide::Left => {
 							self.left_arm = Some(rest_pose_snapshot);
-							self.last_left_arm_hold_ns = None;
+							self.last_left_arm_hold_ns = Some(timestamp_ns);
 						}
 						HandSide::Right => {
 							self.right_arm = Some(rest_pose_snapshot);
-							self.last_right_arm_hold_ns = None;
+							self.last_right_arm_hold_ns = Some(timestamp_ns);
 						}
 					}
 					frame
 						.metadata
 						.notes
 						.push(format!("mediapipe.stability {}_arm=rest_pose_hands_missing", side.prefix()));
+					return;
 				}
 				LostSignalBehavior::Hold => {
-					let snapshot = match side {
-						HandSide::Left => self.left_arm.as_ref(),
-						HandSide::Right => self.right_arm.as_ref(),
-					}
-					.filter(|snapshot| {
-						timestamp_ns.saturating_sub(snapshot.timestamp_ns) <= lost_signal_part_hold_ns(rules, LostSignalPart::Arms)
-					});
-					let Some(snapshot) = snapshot else {
-						return;
-					};
-					let mut held_count = 0usize;
-					for bone in [snapshot.upper.clone(), snapshot.lower.clone(), snapshot.hand.clone()]
-						.into_iter()
-						.flatten()
-					{
-						let mut bone = bone;
-						bone.state = SampleState::Held;
-						bone.confidence = bone.confidence.min(quality.score.max(0.25));
-						upsert_body_bone(frame, bone);
-						held_count += 1;
-					}
-					if held_count == 0 {
+					if !rules.hold_lost_landmarks || elapsed > lost_signal_part_hold_ns(rules, LostSignalPart::Arms) {
 						return;
 					}
-					match side {
-						HandSide::Left => self.last_left_arm_hold_ns = Some(timestamp_ns),
-						HandSide::Right => self.last_right_arm_hold_ns = Some(timestamp_ns),
-					}
-					frame
-						.metadata
-						.notes
-						.push(format!("mediapipe.stability {}_arm=hold_hands_missing", side.prefix()));
 				}
 				LostSignalBehavior::Drop => {
 					match side {
@@ -941,21 +1175,11 @@ impl MotionStabilizer {
 						.metadata
 						.notes
 						.push(format!("mediapipe.stability {}_arm=drop_hands_missing", side.prefix()));
+					return;
 				}
 			}
-			return;
 		}
-		if !rules.hold_lost_landmarks {
-			return;
-		}
-		let snapshot = match side {
-			HandSide::Left => self.left_arm.as_ref(),
-			HandSide::Right => self.right_arm.as_ref(),
-		}
-		.filter(|snapshot| timestamp_ns.saturating_sub(snapshot.timestamp_ns) <= Self::SHORT_OCCLUSION_NS);
-		let Some(snapshot) = snapshot else {
-			return;
-		};
+		let snapshot = previous;
 		let mut held_count = 0usize;
 		for bone in [snapshot.upper.clone(), snapshot.lower.clone(), snapshot.hand.clone()]
 			.into_iter()
@@ -977,21 +1201,28 @@ impl MotionStabilizer {
 		frame.metadata.notes.push(format!("mediapipe.stability {}_arm=held", side.prefix()));
 	}
 
-	fn rest_pose_arm_bone(previous: Option<&BoneSample>, bone: HumanoidBone, target_rotation: [f32; 4], confidence: f32) -> BoneSample {
+	fn rest_pose_bone(
+		previous: Option<&BoneSample>,
+		bone: HumanoidBone,
+		target_rotation: [f32; 4],
+		confidence: f32,
+		alpha: f32,
+	) -> BoneSample {
 		let mut rest_pose = body_bone_sample_with_confidence(bone, target_rotation, confidence.max(0.2));
-		rest_pose.state = SampleState::Valid;
+		rest_pose.state = SampleState::Fallback;
 		let Some(previous) = previous else {
 			return rest_pose;
 		};
-		let mut blended = blend_body_bone(Some(previous), Some(&rest_pose), 0.18).unwrap_or(rest_pose);
+		let mut blended = blend_body_bone(Some(previous), Some(&rest_pose), alpha).unwrap_or(rest_pose);
 		blended.confidence = confidence.max(0.2);
-		blended.state = SampleState::Valid;
+		blended.state = SampleState::Fallback;
 		blended
 	}
 
 	fn apply_hand(
 		&mut self,
 		hand: &mut Option<HandMotion>,
+		info: &mut PartInfo,
 		quality: &ObservationQuality,
 		timestamp_ns: u64,
 		side: HandSide,
@@ -1054,22 +1285,33 @@ impl MotionStabilizer {
 					self.last_right_hand_hold_ns = None;
 				}
 			},
-			LostSignalBehavior::RestPose | LostSignalBehavior::Hold => {
+			behavior => {
 				if !rules.hold_lost_landmarks {
 					return;
 				}
-				let snapshot = match side {
-					HandSide::Left => self.left_hand.as_ref(),
-					HandSide::Right => self.right_hand.as_ref(),
-				}
-				.filter(|snapshot| {
-					timestamp_ns.saturating_sub(snapshot.timestamp_ns) <= lost_signal_part_hold_ns(rules, LostSignalPart::Hands)
-				});
+				let (snapshot, moved_ns) = match side {
+					HandSide::Left => (&mut self.left_hand, self.last_left_hand_hold_ns),
+					HandSide::Right => (&mut self.right_hand, self.last_right_hand_hold_ns),
+				};
 				let Some(snapshot) = snapshot else {
 					return;
 				};
+				let age = timestamp_ns.saturating_sub(snapshot.timestamp_ns);
+				let resting = behavior == LostSignalBehavior::RestPose && age > rest::RELAX_AFTER_NS;
+				if resting {
+					let since = moved_ns.map_or(0, |at| timestamp_ns.saturating_sub(at));
+					snapshot.motion = blend_hand_motion(&snapshot.motion, &rest::relaxed(&snapshot.motion, side), rest::ease(since));
+				} else if behavior == LostSignalBehavior::Hold && age > lost_signal_part_hold_ns(rules, LostSignalPart::Hands) {
+					return;
+				}
 				let mut motion = snapshot.motion.clone();
 				motion.tracking_state = TrackingState::Recovering;
+				*info = PartInfo {
+					// ここでは「撮った時」から数える。送る時に、撮ってからの時間を足す。
+					age_ns: (!resting).then_some(age),
+					state: Some(if resting { SampleState::Fallback } else { SampleState::Held }),
+					absence: None,
+				};
 				motion.confidence = motion.confidence.min(quality.score.max(0.25));
 				for finger in &mut motion.fingers {
 					finger.confidence = finger.confidence.min(motion.confidence);
@@ -1087,7 +1329,7 @@ impl MotionStabilizer {
 fn recovery_alpha(held_at_ns: Option<u64>, timestamp_ns: u64, recovery_window_ns: u64) -> Option<f32> {
 	let held_at_ns = held_at_ns?;
 	let elapsed = timestamp_ns.saturating_sub(held_at_ns);
-	if elapsed > recovery_window_ns {
+	if recovery_window_ns == 0 || elapsed > recovery_window_ns {
 		return None;
 	}
 	Some((elapsed as f32 / recovery_window_ns as f32).clamp(0.0, 1.0))
@@ -1260,9 +1502,6 @@ fn blend_hand_motion(previous: &HandMotion, current: &HandMotion, alpha: f32) ->
 }
 
 fn head_observation_quality(pose: &NativePose, face: &NativeFace, min_confidence: f32) -> ObservationQuality {
-	if face.matrix_rows >= 3 && face.matrix_cols >= 3 {
-		return ObservationQuality::new(face.confidence.max(0.75), "face_matrix");
-	}
 	if face.landmark_count >= FACE_LANDMARK_COUNT as u32 {
 		return ObservationQuality::new(face.confidence.max(0.75), "face_landmarks");
 	}
@@ -1297,85 +1536,9 @@ fn head_observation_quality(pose: &NativePose, face: &NativeFace, min_confidence
 	ObservationQuality::new(0.0, "missing")
 }
 
-fn arms_observation_quality(
-	pose: &NativePose,
-	min_confidence: f32,
-	hand_ik_enabled: bool,
-	left_hand: &ObservationQuality,
-	right_hand: &ObservationQuality,
-) -> ObservationQuality {
-	if pose.world_landmark_count < 17 && pose.landmark_count < 17 {
-		return hand_ik_arm_observation_quality(hand_ik_enabled, left_hand, right_hand);
-	}
-	let confidence = landmark_confidence([
-		pose.landmarks[11],
-		pose.landmarks[12],
-		pose.landmarks[13],
-		pose.landmarks[14],
-		pose.landmarks[15],
-		pose.landmarks[16],
-	]);
-	let points = if pose.world_landmark_count >= 17 {
-		[
-			head_world_point(pose, 11),
-			head_world_point(pose, 12),
-			head_world_point(pose, 13),
-			head_world_point(pose, 14),
-			head_world_point(pose, 15),
-			head_world_point(pose, 16),
-		]
-	} else {
-		[
-			pose_point(pose, 11),
-			pose_point(pose, 12),
-			pose_point(pose, 13),
-			pose_point(pose, 14),
-			pose_point(pose, 15),
-			pose_point(pose, 16),
-		]
-	};
-	let lengths = [
-		distance3d(points[0], points[2]),
-		distance3d(points[2], points[4]),
-		distance3d(points[1], points[3]),
-		distance3d(points[3], points[5]),
-	];
-	if lengths.iter().any(|length| !length.is_finite() || *length <= 1e-5) {
-		let hand_ik = hand_ik_arm_observation_quality(hand_ik_enabled, left_hand, right_hand);
-		if hand_ik.is_tracked() {
-			return hand_ik;
-		}
-		return ObservationQuality::new(confidence * 0.2, "degenerate");
-	}
-	if confidence < min_confidence {
-		let hand_ik = hand_ik_arm_observation_quality(hand_ik_enabled, left_hand, right_hand);
-		if hand_ik.is_tracked() {
-			return hand_ik;
-		}
-		return ObservationQuality::new(confidence * 0.45, "low_confidence");
-	}
-	let left_ratio = lengths[0].min(lengths[1]) / lengths[0].max(lengths[1]);
-	let right_ratio = lengths[2].min(lengths[3]) / lengths[2].max(lengths[3]);
-	let symmetry = left_ratio.min(right_ratio).clamp(0.0, 1.0);
-	ObservationQuality::new(confidence * (0.55 + 0.45 * symmetry), "pose_chain")
-}
-
-fn hand_ik_arm_observation_quality(
-	hand_ik_enabled: bool,
-	left_hand: &ObservationQuality,
-	right_hand: &ObservationQuality,
-) -> ObservationQuality {
-	if !hand_ik_enabled {
-		return ObservationQuality::new(0.0, "missing");
-	}
-	let hand_score = left_hand.score.max(right_hand.score);
-	if hand_score <= 0.0 {
-		return ObservationQuality::new(0.0, "missing");
-	}
-	if hand_score >= 0.55 {
-		return ObservationQuality::new(hand_score * 0.70, "hand_ik");
-	}
-	ObservationQuality::new(hand_score * 0.45, "hand_ik_low_confidence")
+fn hand_wrist_in_frame(hand: &NativeHand) -> bool {
+	let wrist = hand.landmarks[0];
+	(0.0..=1.0).contains(&wrist.x) && (0.0..=1.0).contains(&wrist.y)
 }
 
 fn hand_observation_quality(side: &str, hands: &NativeHands, min_confidence: f32) -> ObservationQuality {
@@ -1389,6 +1552,9 @@ fn hand_observation_quality(side: &str, hands: &NativeHands, min_confidence: f32
 	};
 	if hand.landmark_count < HAND_LANDMARK_COUNT as u32 {
 		return ObservationQuality::new(hand.confidence.max(hand.handedness_score) * 0.2, "partial_landmarks");
+	}
+	if !hand_wrist_in_frame(hand) {
+		return ObservationQuality::new(0.0, "outside_frame");
 	}
 	let confidence = hand.confidence.max(hand.handedness_score).clamp(0.0, 1.0);
 	let landmarks = if hand.world_landmark_count >= HAND_LANDMARK_COUNT as u32 {
@@ -1432,7 +1598,7 @@ pub fn native_mediapipe_signals(
 	face: &NativeFace,
 	config: &MediaPipePostProcessConfig,
 ) -> Vec<MotionSignal> {
-	native_mediapipe_signals_base(pose, hands, face, config, true)
+	native_mediapipe_signals_base(pose, hands, face, config, true, &mut Default::default(), 0).0
 }
 
 fn native_mediapipe_signals_base(
@@ -1441,16 +1607,16 @@ fn native_mediapipe_signals_base(
 	face: &NativeFace,
 	config: &MediaPipePostProcessConfig,
 	reconcile_head_with_pose: bool,
-) -> Vec<MotionSignal> {
+	history: &mut [ArmHistory; 2],
+	timestamp_ns: u64,
+) -> (Vec<MotionSignal>, ObservationSet) {
 	let mut signals = Vec::with_capacity(native_mediapipe_signal_capacity_hint(pose, hands, face, config));
 	let pose_head_signals = if config.head_enabled && config.rules.head_from_pose && pose.landmark_count >= 9 {
 		head_signals_from_pose(pose, config.min_landmark_confidence)
 	} else {
 		Vec::new()
 	};
-	if (config.head_enabled || config.face_enabled)
-		&& (face.matrix_rows >= 3 || face.matrix_cols >= 3 || face.landmark_count > 0 || face.blendshape_count > 0)
-	{
+	if (config.head_enabled || config.face_enabled) && (face.landmark_count > 0 || face.blendshape_count > 0) {
 		push_face_signals(&mut signals, face, config);
 		if reconcile_head_with_pose && config.head_enabled && config.rules.head_reconcile {
 			reconcile_head_signals_with_pose(&mut signals, &pose_head_signals);
@@ -1488,12 +1654,28 @@ fn native_mediapipe_signals_base(
 			);
 		}
 	}
-	if config.arms_ik_enabled {
-		if config.rules.arm_from_pose {
-			push_arm_pose_signals(&mut signals, pose, config);
-		}
-		if config.rules.arm_ik_from_hands {
-			push_arm_ik_from_hand_signals(&mut signals, config);
+	let left_hand = hand_observation_quality("left", hands, config.min_landmark_confidence);
+	let right_hand = hand_observation_quality("right", hands, config.min_landmark_confidence);
+	let mut arms = [ObservationQuality::new(0.0, "missing"); 2];
+	if !config.arms_ik_enabled {
+		*history = Default::default();
+	} else {
+		for (index, hand) in [left_hand, right_hand].into_iter().enumerate() {
+			let side = ["left", "right"][index];
+			let before = signals.len();
+			if config.rules.arm_from_pose {
+				arms[index] = push_arm_pose_side_signals(&mut signals, side, pose, index, config, history[index].continuing(timestamp_ns));
+			}
+			if !history[index].accept_pose(pose, index, config, timestamp_ns, &mut arms[index], hand.is_tracked()) {
+				signals.truncate(before);
+			}
+			let ik = ObservationQuality::new(hand.score * 0.70, "hand_ik");
+			if signals.len() == before && config.rules.arm_ik_from_hands && ik.is_tracked() {
+				push_arm_ik_side_from_hand_signals(&mut signals, side, config);
+				if signals.len() > before {
+					arms[index] = ik;
+				}
+			}
 		}
 	}
 	if config.torso_enabled {
@@ -1505,7 +1687,15 @@ fn native_mediapipe_signals_base(
 	if config.feet_enabled {
 		push_feet_signals(&mut signals, pose, config);
 	}
-	signals
+	(
+		signals,
+		ObservationSet {
+			head: head_observation_quality(pose, face, config.min_landmark_confidence),
+			arms,
+			left_hand,
+			right_hand,
+		},
+	)
 }
 
 fn native_mediapipe_signal_capacity_hint(
@@ -1518,9 +1708,7 @@ fn native_mediapipe_signal_capacity_hint(
 	if config.head_enabled && config.rules.head_from_pose && pose.landmark_count >= 9 {
 		capacity += 3;
 	}
-	if (config.head_enabled || config.face_enabled)
-		&& (face.matrix_rows >= 3 || face.matrix_cols >= 3 || face.landmark_count > 0 || face.blendshape_count > 0)
-	{
+	if (config.head_enabled || config.face_enabled) && (face.landmark_count > 0 || face.blendshape_count > 0) {
 		if config.head_enabled {
 			capacity += 3;
 		}
@@ -1653,15 +1841,6 @@ fn head_world_point(pose: &NativePose, index: usize) -> Point3 {
 	}
 }
 
-fn pose_point(pose: &NativePose, index: usize) -> Point3 {
-	let landmark = pose.landmarks[index];
-	Point3 {
-		x: landmark.x,
-		y: landmark.y,
-		z: landmark.z,
-	}
-}
-
 fn reconcile_head_signals_with_pose(signals: &mut Vec<MotionSignal>, pose_head: &[MotionSignal]) {
 	if pose_head.is_empty() || !signals.iter().any(|signal| signal.name.starts_with("head.")) {
 		return;
@@ -1699,94 +1878,48 @@ fn reconcile_head_signals_with_pose(signals: &mut Vec<MotionSignal>, pose_head: 
 	}
 }
 
+const EYE_SIGNALS: [&str; 4] = ["eye.left.yaw", "eye.right.yaw", "eye.left.pitch", "eye.right.pitch"];
+
 fn push_face_signals(signals: &mut Vec<MotionSignal>, face: &NativeFace, config: &MediaPipePostProcessConfig) {
 	push_face_head_signals(signals, face, config);
 	if !config.face_enabled {
 		return;
 	}
 
+	let mut shapes = face.blendshapes;
+	let shapes = &mut shapes[..(face.blendshape_count as usize).min(face.blendshapes.len())];
+	config.face_fit.apply(shapes);
 	let score = |name: &str| -> f32 {
-		face.blendshapes
+		shapes
 			.iter()
-			.take(face.blendshape_count as usize)
-			.find_map(|blendshape| {
-				let actual = blendshape_name(blendshape.name);
-				(actual == name).then_some(blendshape.score)
-			})
-			.unwrap_or(0.0)
+			.find(|blendshape| blendshape.name == name)
+			.map_or(0.0, |blendshape| blendshape.score)
 	};
 	let left_yaw = score("eyeLookOutLeft") - score("eyeLookInLeft");
 	let right_yaw = score("eyeLookInRight") - score("eyeLookOutRight");
 	let left_pitch = score("eyeLookUpLeft") - score("eyeLookDownLeft");
 	let right_pitch = score("eyeLookUpRight") - score("eyeLookDownRight");
-	let mut emitted_eye_signal = false;
-	for (name, value, confidence) in [
-		(
-			"eye.left.yaw",
-			left_yaw.clamp(-1.0, 1.0),
-			score("eyeLookOutLeft").max(score("eyeLookInLeft")),
-		),
-		(
-			"eye.right.yaw",
-			right_yaw.clamp(-1.0, 1.0),
-			score("eyeLookOutRight").max(score("eyeLookInRight")),
-		),
-		(
-			"eye.left.pitch",
-			left_pitch.clamp(-1.0, 1.0),
-			score("eyeLookUpLeft").max(score("eyeLookDownLeft")),
-		),
-		(
-			"eye.right.pitch",
-			right_pitch.clamp(-1.0, 1.0),
-			score("eyeLookUpRight").max(score("eyeLookDownRight")),
-		),
-	] {
-		if confidence > 0.0 {
-			push_scalar(signals, name, value, confidence);
-			emitted_eye_signal = true;
+	let confidence = face.confidence.clamp(0.0, 1.0);
+	if face.blendshape_count > 0 {
+		for (name, value) in EYE_SIGNALS.into_iter().zip([left_yaw, right_yaw, left_pitch, right_pitch]) {
+			push_scalar(signals, name, value.clamp(-1.0, 1.0), confidence);
 		}
-	}
-	if !emitted_eye_signal && face.landmark_count > 0 {
-		let eye_confidence = face.confidence.clamp(0.0, 1.0);
-		if eye_confidence >= config.min_landmark_confidence {
-			for name in ["eye.left.yaw", "eye.right.yaw", "eye.left.pitch", "eye.right.pitch"] {
-				push_scalar(signals, name, 0.0, eye_confidence);
-			}
-		}
+	} else if confidence >= config.min_landmark_confidence {
+		push_unknown_gaze(signals, confidence);
 	}
 
-	for blendshape in face.blendshapes.iter().take(face.blendshape_count as usize) {
-		let name = blendshape_name(blendshape.name);
+	for blendshape in shapes.iter() {
+		let name = blendshape.name;
 		if name.is_empty() || name == "_neutral" {
 			continue;
 		}
-		let value = remap_eye_openness_blendshape(&name, blendshape.score, config.eye_open_bias);
+		let value = remap_eye_openness_blendshape(name, blendshape.score, config.eye_open_bias);
 		push_scalar_owned(signals, format!("face.{name}"), value, 1.0);
 	}
 }
 
 fn push_face_head_signals(signals: &mut Vec<MotionSignal>, face: &NativeFace, config: &MediaPipePostProcessConfig) {
-	let c = face.matrix_cols as usize;
-	let confidence = if face.confidence > 0.0 { face.confidence } else { 0.75 }.clamp(0.0, 1.0);
-
-	if config.head_enabled && config.rules.head_from_face_matrix && c >= 3 && face.matrix.len() >= 11 {
-		let [r00, r01, r02, r10, r11, r12, r20, r21, r22] = normalized_face_rotation(face);
-		let _ = (r00, r01, r20, r21);
-		let pitch = (-r12).clamp(-1.0, 1.0).asin();
-		let yaw = r02.atan2(r22);
-		let roll = r10.atan2(r11);
-		push_scalar(signals, "head.yaw", (yaw / 0.85).clamp(-1.0, 1.0), confidence);
-		let pitch_signal = if let Some(model) = config.face_pose_model.as_ref().filter(|model| model.enabled) {
-			face_landmark_head_estimate(face, config.min_landmark_confidence, Some(model))
-				.map(|estimate| estimate.pitch)
-				.unwrap_or_else(|| (pitch / 0.65).clamp(-1.0, 1.0))
-		} else {
-			(pitch / 0.65).clamp(-1.0, 1.0)
-		};
-		push_scalar(signals, "head.pitch", pitch_signal, confidence);
-		push_scalar(signals, "head.roll", (roll / 0.55).clamp(-1.0, 1.0), confidence);
-	} else if config.head_enabled && face.landmark_count >= FACE_LANDMARK_COUNT as u32 {
+	if config.head_enabled && face.landmark_count >= FACE_LANDMARK_COUNT as u32 {
 		signals.extend(head_signals_from_face_landmarks(
 			face,
 			config.min_landmark_confidence,
@@ -1915,29 +2048,97 @@ fn push_neutral_eye_signals_from_pose(out: &mut Vec<MotionSignal>, pose: &Native
 	if confidence < min_confidence {
 		return;
 	}
-	for name in ["eye.left.yaw", "eye.right.yaw", "eye.left.pitch", "eye.right.pitch"] {
-		out.push(signal_scalar(name, 0.0, confidence));
-	}
+	push_unknown_gaze(out, confidence);
 }
 
-fn normalized_face_rotation(face: &NativeFace) -> [f32; 9] {
-	let c = face.matrix_cols.max(4) as usize;
-	let mut row0 = [face.matrix[0], face.matrix[1], face.matrix[2]];
-	let mut row1 = [face.matrix[c], face.matrix[c + 1], face.matrix[c + 2]];
-	let mut row2 = [face.matrix[2 * c], face.matrix[(2 * c) + 1], face.matrix[(2 * c) + 2]];
-	normalize_vec3(&mut row0);
-	normalize_vec3(&mut row1);
-	normalize_vec3(&mut row2);
-	[row0[0], row0[1], row0[2], row1[0], row1[1], row1[2], row2[0], row2[1], row2[2]]
+/// 目が見えない間は正面へ戻す。見て得た値ではないので、推定と印を付ける。
+fn push_unknown_gaze(out: &mut Vec<MotionSignal>, confidence: f32) {
+	out.extend(EYE_SIGNALS.map(|name| MotionSignal {
+		state: SampleState::Inferred,
+		..scalar(name, 0.0, confidence)
+	}));
 }
 
-fn normalize_vec3(row: &mut [f32; 3]) {
-	let length = (row[0].mul_add(row[0], row[1].mul_add(row[1], row[2] * row[2]))).sqrt();
-	if !length.is_finite() || length <= 1e-6 {
+/// 表情の点数 1.0 を、何度の視線とみなすか。点数は角度ではないので、目安。
+const GAZE_FULL_DEG: f32 = 35.0;
+
+/// 目の点数から、視線の向きを作る。目が見えなければ送らず、理由を書く。
+fn describe_gaze(frame: &mut UNMotionFrame, native: &NativeMediaPipeOutput, config: &MediaPipePostProcessConfig) {
+	if !config.face_enabled {
+		frame.parts.eyes.absence = Some(Absence::Disabled);
 		return;
 	}
-	for value in row {
-		*value /= length;
+	let measured = |s: &MotionSignal| EYE_SIGNALS.contains(&s.name.as_str()) && s.state == SampleState::Valid;
+	if !frame.signals.iter().any(measured) {
+		frame.parts.eyes.absence = Some(why_missing(&native.pose, 0));
+		return;
+	}
+	let angle =
+		|name: &str| scalar_signal_with_confidence_from_signals(&frame.signals, name).map(|(v, _)| (v * GAZE_FULL_DEG).to_radians());
+	let confidence = native.face.confidence.clamp(0.0, 1.0);
+	let gaze = |yaw: Option<f32>, pitch: Option<f32>| {
+		let (yaw, pitch) = (yaw?, pitch?);
+		Some(GazeSample {
+			origin: None,
+			direction: Vec3f {
+				x: yaw.sin() * pitch.cos(),
+				y: pitch.sin(),
+				z: yaw.cos() * pitch.cos(),
+			},
+			target: None,
+			confidence,
+			source_index: Some(0),
+		})
+	};
+	frame.eyes = Some(EyeMotion {
+		tracking_state: TrackingState::Valid,
+		confidence,
+		left_gaze: gaze(angle("eye.left.yaw"), angle("eye.left.pitch")),
+		right_gaze: gaze(angle("eye.right.yaw"), angle("eye.right.pitch")),
+		combined_gaze: None,
+		blink_left: None,
+		blink_right: None,
+	});
+	frame.parts.eyes.state = Some(SampleState::Inferred);
+}
+
+fn describe_missing_parts(frame: &mut UNMotionFrame, native: &NativeMediaPipeOutput) {
+	const LEFT_WRIST: usize = 15;
+	const RIGHT_WRIST: usize = 16;
+	let filled = |info: &PartInfo| info.state == Some(SampleState::Fallback);
+	let measured_face = native.face.landmark_count > 0 || native.face.blendshape_count > 0;
+	for (missing, info, landmark) in [
+		(!measured_face, &mut frame.parts.face, 0),
+		(
+			frame.left_hand.is_none() || filled(&frame.parts.left_hand),
+			&mut frame.parts.left_hand,
+			LEFT_WRIST,
+		),
+		(
+			frame.right_hand.is_none() || filled(&frame.parts.right_hand),
+			&mut frame.parts.right_hand,
+			RIGHT_WRIST,
+		),
+	] {
+		if missing {
+			info.absence = Some(why_missing(&native.pose, landmark));
+		}
+	}
+	if native.pose.landmark_count == 0 && frame.body.is_none() {
+		frame.parts.body.absence = Some(Absence::Unknown);
+	}
+}
+
+/// 体の点が画面の外にあれば「外」、中にあるのに見つからなければ「隠れた」。体も見えなければ分からない。
+fn why_missing(pose: &NativePose, landmark: usize) -> Absence {
+	if pose.landmark_count as usize <= landmark {
+		return Absence::Unknown;
+	}
+	let at = pose.landmarks[landmark];
+	if (0.0..=1.0).contains(&at.x) && (0.0..=1.0).contains(&at.y) {
+		Absence::Occluded
+	} else {
+		Absence::OutOfView
 	}
 }
 
@@ -1949,7 +2150,7 @@ fn push_hand_signals(
 	include_fingers: bool,
 ) {
 	let confidence = hand.confidence.max(hand.handedness_score).clamp(0.0, 1.0);
-	if confidence < config.min_landmark_confidence {
+	if confidence < config.min_landmark_confidence || !hand_wrist_in_frame(hand) {
 		return;
 	}
 	let normalized = hand_points(hand);
@@ -1983,22 +2184,9 @@ fn push_hand_signals(
 	}
 }
 
-fn native_hand_motions(native: &NativeMediaPipeOutput, config: &MediaPipePostProcessConfig) -> (Option<HandMotion>, Option<HandMotion>) {
+fn native_hand_motions(hands: &NativeHands, config: &MediaPipePostProcessConfig) -> (Option<HandMotion>, Option<HandMotion>) {
 	let mut left = None;
 	let mut right = None;
-	let mut hands = NativeHands::default();
-	if native.holistic.left_hand.landmark_count > 0 || native.holistic.right_hand.landmark_count > 0 {
-		let mut count = 0usize;
-		for hand in [native.holistic.left_hand, native.holistic.right_hand] {
-			if hand.landmark_count >= HAND_LANDMARK_COUNT as u32 && count < MAX_HANDS {
-				hands.hands[count] = hand;
-				count += 1;
-			}
-		}
-		hands.hand_count = count as u32;
-	} else {
-		hands = native.hands;
-	}
 	for hand in hands
 		.hands
 		.iter()
@@ -2177,7 +2365,9 @@ fn anatomical_body_bone_max_angle_rad(bone: HumanoidBone) -> f32 {
 fn anatomical_finger_max_angles_rad(finger: Finger) -> [f32; 3] {
 	match finger {
 		Finger::Thumb => [deg_to_rad(75.0), deg_to_rad(95.0), deg_to_rad(90.0)],
-		Finger::Index | Finger::Middle | Finger::Ring | Finger::Little => [deg_to_rad(100.0), deg_to_rad(120.0), deg_to_rad(90.0)],
+		Finger::Index | Finger::Middle | Finger::Ring | Finger::Little | Finger::Unknown => {
+			[deg_to_rad(100.0), deg_to_rad(120.0), deg_to_rad(90.0)]
+		}
 	}
 }
 
@@ -2373,15 +2563,6 @@ fn lost_signal_part_behavior(rules: &MediaPipePostProcessRules, part: LostSignal
 	}
 }
 
-fn lost_signal_part_rest_pose_blend(rules: &MediaPipePostProcessRules, part: LostSignalPart) -> f32 {
-	match part {
-		LostSignalPart::Head => rules.lost_signal_head_rest_pose_blend,
-		LostSignalPart::Hands => rules.lost_signal_hands_rest_pose_blend,
-		LostSignalPart::Arms => rules.lost_signal_arms_rest_pose_blend,
-	}
-	.clamp(0.0, 1.0)
-}
-
 fn lost_signal_part_hold_ns(rules: &MediaPipePostProcessRules, part: LostSignalPart) -> u64 {
 	let seconds = match part {
 		LostSignalPart::Head => rules.lost_signal_head_hold_seconds,
@@ -2397,11 +2578,6 @@ fn lost_signal_recovery_ns(rules: &MediaPipePostProcessRules) -> u64 {
 
 fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
 	if value.trim().is_empty() { fallback } else { value }
-}
-
-fn rest_pose_upper_arm_rotation(side: HandSide, i_pose_blend: f32) -> [f32; 4] {
-	let i_pose = quat_from_to(side.arm_rest_axis(), [0.0, -1.0, 0.0]);
-	quat_array_nlerp(IDENTITY_QUAT_ARRAY, i_pose, i_pose_blend)
 }
 
 fn body_bone_sample(bone: HumanoidBone, rotation: [f32; 4]) -> BoneSample {
@@ -2950,7 +3126,7 @@ fn typed_finger_poses(side: &str, landmarks: &[Point3; HAND_LANDMARK_COUNT], con
 					.zip(curls)
 					.map(|(segment, curl)| TransformSample {
 						translation: None,
-						rotation: Some(finger_joint_rotation(side, name, segment, curl, spread)),
+						rotation: Some(to_body_axes(finger_joint_rotation(side, name, segment, curl, spread))),
 						scale: None,
 						linear_velocity: None,
 						angular_velocity: None,
@@ -2960,6 +3136,11 @@ fn typed_finger_poses(side: &str, landmarks: &[Point3; HAND_LANDMARK_COUNT], con
 			}
 		})
 		.collect()
+}
+
+/// 指の計算は、x と y が体と逆の軸で書かれている。送るのは体と同じ軸。
+fn to_body_axes(q: Quatf) -> Quatf {
+	Quatf { x: -q.x, y: -q.y, ..q }
 }
 
 fn finger_joint_rotation(side: &str, finger: &str, segment: &str, joint_curl: f32, spread: f32) -> Quatf {
@@ -3103,15 +3284,6 @@ fn euler_radians_to_quat_array(pitch: f32, yaw: f32, roll: f32) -> [f32; 4] {
 	[quat.x, quat.y, quat.z, quat.w]
 }
 
-fn push_arm_pose_signals(signals: &mut Vec<MotionSignal>, pose: &NativePose, config: &MediaPipePostProcessConfig) {
-	if pose.landmark_count < 17 {
-		return;
-	}
-	for (side, shoulder, elbow, wrist) in [("left", 11, 13, 15), ("right", 12, 14, 16)] {
-		push_arm_pose_side_signals(signals, side, pose, shoulder, elbow, wrist, config);
-	}
-}
-
 const LEFT_ARM_SIGNAL_NAMES: [&str; 12] = [
 	"arm.left.shoulder.x",
 	"arm.left.shoulder.y",
@@ -3238,30 +3410,58 @@ fn push_arm_point_signals(
 	push_static_scalar_values(signals, names, values, confidence);
 }
 
+// Visibility measures occlusion. Presence alone can stay high behind a desk.
+// Decide once, before emitting signals, so a rejected wrist cannot drive the arm.
 fn push_arm_pose_side_signals(
 	signals: &mut Vec<MotionSignal>,
 	side: &str,
 	pose: &NativePose,
-	shoulder_index: usize,
-	elbow_index: usize,
-	wrist_index: usize,
+	index: usize,
 	config: &MediaPipePostProcessConfig,
-) {
-	let confidence = landmark_confidence([
-		pose.landmarks[shoulder_index],
-		pose.landmarks[elbow_index],
-		pose.landmarks[wrist_index],
-	]);
-	if confidence < config.min_landmark_confidence {
-		return;
+	continuing: bool,
+) -> ObservationQuality {
+	let indices = [11 + index, 13 + index, 15 + index];
+	if pose.landmark_count as usize <= indices[2] {
+		return ObservationQuality::new(0.0, "missing");
 	}
-	let use_world = pose.world_landmark_count > wrist_index as u32;
-	let shoulder = pose_arm_point(pose, shoulder_index, use_world);
-	let elbow = pose_arm_point(pose, elbow_index, use_world);
-	let wrist = pose_arm_point(pose, wrist_index, use_world);
-	let bend = arm_bend_signal(shoulder, elbow, wrist);
-
-	push_arm_point_signals(signals, side, shoulder, elbow, wrist, bend, confidence);
+	let mut confidence = 1.0_f32;
+	for i in indices {
+		let point = pose.landmarks[i];
+		if !(0.0..=1.0).contains(&point.x) || !(0.0..=1.0).contains(&point.y) {
+			return ObservationQuality::new(0.0, "outside_frame");
+		}
+		if !point.visibility.is_finite() || !point.presence.is_finite() {
+			return ObservationQuality::new(0.0, "invalid");
+		}
+		// Require evidence for both visibility and frame presence. The product
+		// is a conservative score, not a calibrated probability.
+		confidence = confidence.min(point.visibility.clamp(0.0, 1.0) * point.presence.clamp(0.0, 1.0));
+	}
+	if confidence <= 0.0 || confidence < config.min_landmark_confidence {
+		return ObservationQuality::new(confidence * 0.45, "occluded");
+	}
+	let use_world = pose.world_landmark_count as usize > indices[2];
+	let [shoulder, elbow, wrist] = indices.map(|i| pose_arm_point(pose, i, use_world));
+	let upper = distance3d(shoulder, elbow);
+	let lower = distance3d(elbow, wrist);
+	if !upper.is_finite() || !lower.is_finite() || upper.min(lower) <= 1e-5 {
+		return ObservationQuality::new(0.0, "degenerate");
+	}
+	// A plausible 3D arm need not have equal segment lengths. Taper the
+	// penalty between ratios 1:2 and 3:4, keeping the original rejection
+	// strength for severe imbalance and the projected landmark fallback.
+	let ratio = upper.min(lower) / upper.max(lower);
+	let balance = if use_world && continuing {
+		(ratio + (ratio - 0.5).max(0.0)).min(1.0)
+	} else {
+		ratio
+	};
+	let quality = ObservationQuality::new(confidence * (0.55 + 0.45 * balance), "pose_chain");
+	if quality.is_tracked() {
+		let bend = arm_bend_signal(shoulder, elbow, wrist);
+		push_arm_point_signals(signals, side, shoulder, elbow, wrist, bend, confidence);
+	}
+	quality
 }
 
 fn pose_arm_point(pose: &NativePose, index: usize, use_world: bool) -> Point3 {
@@ -3383,21 +3583,6 @@ fn push_feet_signals(signals: &mut Vec<MotionSignal>, pose: &NativePose, config:
 
 fn pose_body_point(pose: &NativePose, index: usize, use_world: bool) -> Point3 {
 	pose_arm_point(pose, index, use_world)
-}
-
-fn push_arm_ik_from_hand_signals(signals: &mut Vec<MotionSignal>, config: &MediaPipePostProcessConfig) {
-	for side in ["left", "right"] {
-		if has_arm_side_signals(signals, side) {
-			continue;
-		}
-		push_arm_ik_side_from_hand_signals(signals, side, config);
-	}
-}
-
-fn has_arm_side_signals(signals: &[MotionSignal], side: &str) -> bool {
-	["shoulder", "elbow", "wrist"]
-		.iter()
-		.all(|joint| signal_vec3_from_parts(signals, "arm", side, joint).is_some())
 }
 
 fn push_arm_ik_side_from_hand_signals(signals: &mut Vec<MotionSignal>, side: &str, config: &MediaPipePostProcessConfig) {
@@ -3558,12 +3743,7 @@ fn swap_signal_side(mut signal: MotionSignal) -> MotionSignal {
 	signal
 }
 
-fn blendshape_name(bytes: [u8; 64]) -> String {
-	let len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-	String::from_utf8_lossy(&bytes[..len]).to_string()
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Point3 {
 	x: f32,
 	y: f32,
@@ -4112,12 +4292,9 @@ mod tests {
 		let mut native = NativeMediaPipeOutput::default();
 		native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
 		native.face.confidence = 1.0;
-		native.face.matrix_rows = 4;
-		native.face.matrix_cols = 4;
-		native.face.matrix[0] = 1.0;
-		native.face.matrix[4] = 0.30;
-		native.face.matrix[5] = 1.0;
-		native.face.matrix[10] = 1.0;
+		face_forward(&mut native.face, 0.64);
+		native.face.landmarks[33].y += 0.04;
+		native.face.landmarks[263].y -= 0.04;
 		native.pose.landmark_count = 9;
 		native.pose.landmarks[0] = lm(0.50, 0.48);
 		native.pose.landmarks[2] = lm(0.35, 0.42);
@@ -4184,13 +4361,7 @@ mod tests {
 		let mut native = NativeMediaPipeOutput::default();
 		native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
 		native.face.confidence = 1.0;
-		native.face.matrix_rows = 4;
-		native.face.matrix_cols = 4;
-		native.face.matrix[0] = 1.0;
-		native.face.matrix[5] = 0.94;
-		native.face.matrix[6] = -0.34;
-		native.face.matrix[9] = 0.34;
-		native.face.matrix[10] = 0.94;
+		face_forward(&mut native.face, 0.32);
 		native.pose.landmark_count = 9;
 		native.pose.landmarks[0] = lm(0.50, 0.56);
 		native.pose.landmarks[2] = lm(0.42, 0.42);
@@ -4208,7 +4379,7 @@ mod tests {
 	}
 
 	#[test]
-	fn native_face_landmarks_drive_head_yaw_when_matrix_is_missing() {
+	fn native_face_landmarks_drive_head_yaw() {
 		let input = ImageFrame::new_rgb8(7, 123, "file:test", 1, 1, vec![0, 0, 0]).unwrap();
 		let mut native = NativeMediaPipeOutput::default();
 		native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
@@ -4266,31 +4437,19 @@ mod tests {
 	}
 
 	#[test]
-	fn face_pose_model_overrides_face_matrix_pitch_from_performer_neutral() {
+	fn face_pose_model_uses_the_performers_own_neutral() {
 		let input = ImageFrame::new_rgb8(7, 123, "file:test", 1, 1, vec![0, 0, 0]).unwrap();
 		let mut native = NativeMediaPipeOutput::default();
 		native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
 		native.face.confidence = 1.0;
-		native.face.matrix_rows = 4;
-		native.face.matrix_cols = 4;
-		native.face.matrix[0] = 1.0;
-		native.face.matrix[5] = 0.94;
-		native.face.matrix[6] = -0.34;
-		native.face.matrix[9] = 0.34;
-		native.face.matrix[10] = 0.94;
-		native.face.landmarks[1] = lm3(0.50, 0.54, 0.0);
-		native.face.landmarks[33] = lm3(0.42, 0.40, 0.0);
-		native.face.landmarks[263] = lm3(0.58, 0.40, 0.0);
-		native.face.landmarks[152] = lm3(0.50, 0.80, 0.0);
-		native.face.landmarks[234] = lm3(0.32, 0.55, 0.0);
-		native.face.landmarks[454] = lm3(0.68, 0.55, 0.0);
-		native.face.landmarks[61] = lm3(0.45, 0.62, 0.0);
-		native.face.landmarks[291] = lm3(0.55, 0.62, 0.0);
+		face_forward(&mut native.face, 0.50);
 
+		let without = MediaPipePostProcessor::default().process_native_output(&input, &native);
+		assert!(scalar_value(&without, "head.pitch").expect("head pitch") > 0.2);
 		let mut processor = MediaPipePostProcessor::new(MediaPipePostProcessConfig {
 			face_pose_model: Some(FacePoseModelConfig {
 				enabled: true,
-				neutral_nose_drop_eye_mouth: 0.636,
+				neutral_nose_drop_eye_mouth: 0.50,
 			}),
 			..MediaPipePostProcessConfig::default()
 		});
@@ -4299,34 +4458,11 @@ mod tests {
 
 		assert!(
 			pitch.abs() < 0.03,
-			"face model should replace biased matrix pitch with performer-neutral landmark pitch, got {pitch}"
+			"the face model should measure pitch from the performer's own neutral, got {pitch}"
 		);
 		assert!(
 			frame.metadata.notes.iter().any(|note| note.starts_with("mediapipe.face_metrics ")),
 			"face metrics note should be available for live model sampling"
-		);
-	}
-
-	#[test]
-	fn holistic_face_landmarks_emit_face_metrics_for_model_sampling() {
-		let input = ImageFrame::new_rgb8(7, 123, "file:test", 1, 1, vec![0, 0, 0]).unwrap();
-		let mut native = NativeMediaPipeOutput::default();
-		native.holistic.face.landmark_count = FACE_LANDMARK_COUNT as u32;
-		native.holistic.face.confidence = 1.0;
-		native.holistic.face.landmarks[1] = lm3(0.50, 0.54, 0.0);
-		native.holistic.face.landmarks[33] = lm3(0.42, 0.40, 0.0);
-		native.holistic.face.landmarks[263] = lm3(0.58, 0.40, 0.0);
-		native.holistic.face.landmarks[152] = lm3(0.50, 0.80, 0.0);
-		native.holistic.face.landmarks[234] = lm3(0.32, 0.55, 0.0);
-		native.holistic.face.landmarks[454] = lm3(0.68, 0.55, 0.0);
-		native.holistic.face.landmarks[61] = lm3(0.45, 0.62, 0.0);
-		native.holistic.face.landmarks[291] = lm3(0.55, 0.62, 0.0);
-
-		let frame = MediaPipePostProcessor::default().process_native_output(&input, &native);
-
-		assert!(
-			frame.metadata.notes.iter().any(|note| note.starts_with("mediapipe.face_metrics ")),
-			"holistic face metrics note should be available for live model sampling"
 		);
 	}
 
@@ -4379,6 +4515,96 @@ mod tests {
 	}
 
 	#[test]
+	fn leaning_travels_with_the_body_unless_it_is_turned_off() {
+		let face = |scale: f32| {
+			let mut native = NativeMediaPipeOutput::default();
+			native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
+			native.face.confidence = 1.0;
+			for landmark in &mut native.face.landmarks {
+				*landmark = lm3(0.5, 0.5, 0.0);
+			}
+			for (index, x, y) in [
+				(234, -0.10, 0.0),
+				(454, 0.10, 0.0),
+				(33, -0.06, -0.02),
+				(263, 0.06, -0.02),
+				(1, 0.0, 0.03),
+				(61, -0.03, 0.08),
+				(291, 0.03, 0.08),
+				(152, 0.0, 0.15),
+			] {
+				native.face.landmarks[index] = lm3(0.5 + x * scale, 0.5 + y * scale, 0.0);
+			}
+			native
+		};
+		for scale in [1.0, 0.0] {
+			let mut config = MediaPipePostProcessConfig::default();
+			config.rules.lean_scale = scale;
+			let mut processor = MediaPipePostProcessor::new(config);
+			let mut at = |seq: u64, native: &NativeMediaPipeOutput| {
+				let frame = processor.process_native_output_with_sequence(seq, seq * 33_333_333, native);
+				let root = frame.body.and_then(|body| body.humanoid?.root)?;
+				assert_eq!(frame.header.length_unit, LengthUnit::ShoulderWidth);
+				assert!(root.rotation.is_none());
+				root.translation
+			};
+			let mut last = None;
+			for seq in 0..120 {
+				last = at(seq, &face(if seq < 60 { 1.0 } else { 1.3 }));
+			}
+			let leaned = last.unwrap();
+			assert!(
+				(leaned.z > 0.2) == (scale > 0.0) && leaned.x.abs() < 0.01 && leaned.y == 0.0,
+				"{leaned:?}"
+			);
+			// 顔が消えると、頭を送るのをやめた後も 0 へ戻し、それから位置を外す。
+			let away = NativeMediaPipeOutput::default();
+			let mut z = leaned.z;
+			for seq in 120..700 {
+				match at(seq, &away) {
+					Some(now) => {
+						assert!(z - now.z < 0.05, "{z} {now:?}");
+						z = now.z;
+					}
+					None => break,
+				}
+			}
+			assert!(z < 0.01 && at(700, &away).is_none(), "{z}");
+		}
+	}
+
+	#[test]
+	fn a_hidden_hand_relaxes_and_stays_with_the_arm() {
+		let mut processor = MediaPipePostProcessor::default();
+		let mut tracked = NativeMediaPipeOutput::default();
+		tracked.hands.hand_count = 1;
+		tracked.hands.hands[0].landmark_count = HAND_LANDMARK_COUNT as u32;
+		tracked.hands.hands[0].handedness_is_right = 1;
+		tracked.hands.hands[0].handedness_score = 1.0;
+		for index in 0..HAND_LANDMARK_COUNT {
+			tracked.hands.hands[0].landmarks[index] = lm3(0.45 + index as f32 * 0.003, 0.55 - index as f32 * 0.004, 0.01);
+		}
+		let seen = processor.process_native_output_with_sequence(1, 0, &tracked).right_hand.unwrap();
+		let away = NativeMediaPipeOutput::default();
+		let mut frame = processor.process_native_output_with_sequence(2, 500_000_000, &away);
+		assert_eq!(frame.parts.right_hand.state, Some(SampleState::Held));
+		assert_eq!(frame.right_hand.as_ref().unwrap().fingers[1].joints, seen.fingers[1].joints);
+		for seq in 3..300 {
+			frame = processor.process_native_output_with_sequence(seq, seq * 100_000_000, &away);
+		}
+		let hand = frame.right_hand.clone().unwrap();
+		let want = rest::relaxed(&hand, HandSide::Right);
+		for (got, want) in hand.fingers.iter().zip(&want.fingers) {
+			for (got, want) in got.joints.iter().zip(&want.joints) {
+				assert!(quatf_angle_rad(&got.rotation.unwrap(), &want.rotation.unwrap()) < 0.01);
+			}
+		}
+		assert_eq!(frame.parts.right_hand.state, Some(SampleState::Fallback));
+		assert_eq!(frame.parts.right_hand.absence, Some(Absence::Unknown));
+		assert_eq!(frame.parts.right_hand.age_ns, None);
+	}
+
+	#[test]
 	fn stabilizer_holds_arm_chain_during_short_pose_loss() {
 		let mut processor = MediaPipePostProcessor::new(MediaPipePostProcessConfig {
 			hands_enabled: false,
@@ -4414,13 +4640,13 @@ mod tests {
 		let mut stabilizer = MotionStabilizer::default();
 		let tracked_quality = ObservationSet {
 			head: ObservationQuality::new(1.0, "test"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
 		let lost_quality = ObservationSet {
 			head: ObservationQuality::new(0.0, "missing"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
@@ -4461,14 +4687,14 @@ mod tests {
 	fn stabilizer_blends_head_source_switch_without_loss() {
 		let mut stabilizer = MotionStabilizer::default();
 		let face_quality = ObservationSet {
-			head: ObservationQuality::new(1.0, "face_matrix"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			head: ObservationQuality::new(1.0, "face_landmarks"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
 		let pose_quality = ObservationSet {
 			head: ObservationQuality::new(1.0, "pose_world"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
@@ -4495,7 +4721,7 @@ mod tests {
 				.metadata
 				.notes
 				.iter()
-				.any(|note| note == "mediapipe.stability head=source_switch from=face_matrix to=pose_world")
+				.any(|note| note == "mediapipe.stability head=source_switch from=face_landmarks to=pose_world")
 		);
 	}
 
@@ -4504,13 +4730,13 @@ mod tests {
 		let mut stabilizer = MotionStabilizer::default();
 		let pose_quality = ObservationSet {
 			head: ObservationQuality::new(1.0, "pose_world"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
 		let face_quality = ObservationSet {
-			head: ObservationQuality::new(1.0, "face_matrix"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			head: ObservationQuality::new(1.0, "face_landmarks"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
@@ -4561,14 +4787,14 @@ mod tests {
 	fn stabilizer_respects_disabled_post_process_stability_rules() {
 		let mut stabilizer = MotionStabilizer::default();
 		let tracked_quality = ObservationSet {
-			head: ObservationQuality::new(1.0, "face_matrix"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			head: ObservationQuality::new(1.0, "face_landmarks"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
 		let lost_quality = ObservationSet {
 			head: ObservationQuality::new(0.0, "missing"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
@@ -4609,8 +4835,8 @@ mod tests {
 	fn anatomical_constraints_switch_disables_stability_rules_as_a_group() {
 		let mut stabilizer = MotionStabilizer::default();
 		let quality = ObservationSet {
-			head: ObservationQuality::new(1.0, "face_matrix"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			head: ObservationQuality::new(1.0, "face_landmarks"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
@@ -4641,8 +4867,8 @@ mod tests {
 	fn stabilizer_limits_impossible_head_rotation_jump() {
 		let mut stabilizer = MotionStabilizer::default();
 		let quality = ObservationSet {
-			head: ObservationQuality::new(1.0, "face_matrix"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			head: ObservationQuality::new(1.0, "face_landmarks"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
@@ -4679,13 +4905,13 @@ mod tests {
 		let mut stabilizer = MotionStabilizer::default();
 		let tracked_quality = ObservationSet {
 			head: ObservationQuality::new(0.0, "missing"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(1.0, "test"),
 		};
 		let lost_quality = ObservationSet {
 			head: ObservationQuality::new(0.0, "missing"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
@@ -4724,7 +4950,7 @@ mod tests {
 		let mut stabilizer = MotionStabilizer::default();
 		let tracked_quality = ObservationSet {
 			head: ObservationQuality::new(0.0, "missing"),
-			arms: ObservationQuality::new(0.0, "missing"),
+			arms: [ObservationQuality::new(0.0, "missing"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(1.0, "test"),
 		};
@@ -4762,7 +4988,7 @@ mod tests {
 		let mut stabilizer = MotionStabilizer::default();
 		let quality = ObservationSet {
 			head: ObservationQuality::new(0.0, "missing"),
-			arms: ObservationQuality::new(1.0, "test"),
+			arms: [ObservationQuality::new(1.0, "test"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
@@ -4801,7 +5027,7 @@ mod tests {
 		let mut stabilizer = MotionStabilizer::default();
 		let quality = ObservationSet {
 			head: ObservationQuality::new(0.0, "missing"),
-			arms: ObservationQuality::new(1.0, "test"),
+			arms: [ObservationQuality::new(1.0, "test"); 2],
 			left_hand: ObservationQuality::new(0.0, "missing"),
 			right_hand: ObservationQuality::new(0.0, "missing"),
 		};
@@ -4818,7 +5044,7 @@ mod tests {
 		stabilizer.apply(&mut partial, &quality, &MediaPipePostProcessRules::default());
 
 		let lost_quality = ObservationSet {
-			arms: ObservationQuality::new(0.2, "pose_chain_hands_missing"),
+			arms: [ObservationQuality::new(0.2, "pose_chain_hands_missing"); 2],
 			..quality
 		};
 		let mut held = UNMotionFrame::new(3);
@@ -5231,6 +5457,268 @@ mod tests {
 		assert!(right.fingers.iter().all(|finger| finger.joints.len() == 3));
 	}
 
+	fn observed_arms() -> NativeMediaPipeOutput {
+		let mut input = NativeMediaPipeOutput::default();
+		input.pose.landmark_count = 17;
+		for (i, x) in [(11, 0.4), (12, 0.6)] {
+			for j in 0..3 {
+				input.pose.landmarks[i + 2 * j] = lm3(x, 0.4 + j as f32 * 0.15, 0.0);
+			}
+		}
+		input
+	}
+
+	#[test]
+	fn continuing_a_fast_sweep_when_fingers_disappear_is_not_a_jump() {
+		let mut pose = observed_arms().pose;
+		let config = MediaPipePostProcessConfig::default();
+		let mut state = ArmHistory::default();
+		for (ms, x, hand) in [
+			(0u64, 0.35, true),
+			(30, 0.40, true),
+			(66, 0.46, false),
+			(96, 0.51, false),
+			(126, 0.56, false),
+		] {
+			pose.landmarks[15].x = x;
+			assert!(!state.reject_jump(&pose, 0, &config, ms * 1_000_000, true, hand), "{ms} ms");
+		}
+	}
+
+	#[test]
+	fn hand_loss_needs_a_local_jump_and_resets_on_recovery() {
+		let mut p = observed_arms().pose;
+		let c = MediaPipePostProcessConfig::default();
+		let mut state = ArmHistory::default();
+		let mut sample = |ms: u64, x, hand| {
+			p.landmarks[15].x = x;
+			state.reject_jump(&p, 0, &c, ms * 1_000_000u64, true, hand)
+		};
+		assert!(!sample(0u64, 0.4, true));
+		assert!(!sample(33, 0.41, false)); // fingers disappear, wrist stays
+		assert!(sample(66, 0.5, false));
+		assert!(sample(99, 0.51, false));
+		assert!(!sample(132, 0.4, false)); // pose returns without hand detection
+		assert!(!sample(165, 0.65, true)); // corroborated fast gesture
+		assert!(sample(198, 0.4, false));
+		assert!(!sample(231, 0.4, true));
+		assert!(!sample(500, 0.6, false)); // sparse input
+		assert!(!sample(530, 0.5, true));
+		assert!(!sample(10, 0.7, false)); // capture restarted
+	}
+	#[test]
+	fn loss_gate_ignores_translation_and_pose_only_motion() {
+		let mut p = observed_arms().pose;
+		let mut c = MediaPipePostProcessConfig::default();
+		let mut state = ArmHistory::default();
+		assert!(!state.reject_jump(&p, 0, &c, 0, true, true));
+		for i in [11, 13, 15] {
+			p.landmarks[i].x += 0.2;
+		}
+		assert!(!state.reject_jump(&p, 0, &c, 33_000_000, true, false));
+		p.landmarks[15].x -= 0.2;
+		assert!(!state.reject_jump(&p, 0, &c, 140_000_000, true, false));
+		assert!(!state.reject_jump(&p, 0, &c, 165_000_000, true, true));
+		c.hands_enabled = false;
+		p.landmarks[15].x += 0.2;
+		assert!(!state.reject_jump(&p, 0, &c, 198_000_000, true, false));
+	}
+	#[test]
+	fn a_weak_world_arm_cannot_bootstrap_or_resume_after_occlusion() {
+		let mut input = observed_arms();
+		input.pose.world_landmark_count = 17;
+		input.pose.world_landmarks = input.pose.landmarks;
+		input.pose.world_landmarks[15].y = 0.67;
+		let mut processor = MediaPipePostProcessor::default();
+		for (ms, visibility, valid) in [
+			(0, 0.56, false),
+			(16, 1.0, true),
+			(32, 0.56, true),
+			(48, 0.0, false),
+			(64, 0.56, false),
+			(80, 1.0, true),
+			(300, 0.56, false),
+			(320, 1.0, true),
+			(16, 0.56, false),
+		] {
+			input.pose.landmarks[15].visibility = visibility;
+			let frame = processor.process_native_output_with_sequence(ms, ms * 1_000_000, &input);
+			assert_eq!(
+				body_bone(&frame, HumanoidBone::LeftLowerArm).is_some_and(|b| b.state == SampleState::Valid),
+				valid,
+				"{ms}"
+			);
+		}
+	}
+	#[test]
+	fn plausible_world_arm_keeps_the_visibility_threshold() {
+		let mut input = observed_arms();
+		let p = &mut input.pose;
+		p.world_landmark_count = 17;
+		p.world_landmarks = p.landmarks;
+		p.world_landmarks[15].y = 0.67;
+		p.landmarks[15].visibility = 0.56;
+		let mut c = MediaPipePostProcessConfig::default();
+		let tracked = |p: &NativePose, c: &MediaPipePostProcessConfig| {
+			let mut signals = Vec::new();
+			let quality = push_arm_pose_side_signals(&mut signals, "left", p, 0, c, true);
+			assert_eq!(!signals.is_empty(), quality.is_tracked());
+			quality.is_tracked()
+		};
+		assert!(tracked(p, &c));
+		c.min_landmark_confidence = 0.60;
+		assert!(!tracked(p, &c));
+		c.min_landmark_confidence = 0.55;
+		p.landmarks[15].visibility = 0.54;
+		assert!(!tracked(p, &c));
+		p.landmarks[15].visibility = 0.56;
+		p.world_landmarks[15].y = 0.61;
+		assert!(!tracked(p, &c));
+		p.world_landmarks[15].y = 0.55;
+		assert!(!tracked(p, &c));
+		p.world_landmark_count = 0;
+		p.landmarks[15].y = 0.67;
+		assert!(!tracked(p, &c));
+	}
+
+	#[test]
+	fn marginal_wrist_requires_confirmation_only_after_loss() {
+		let mut p = MediaPipePostProcessor::default();
+		let mut input = observed_arms();
+		for (i, (visibility, live)) in [
+			(1.0, true),
+			(0.6, true),
+			(0.0, false),
+			(0.6, false),
+			(0.0, false),
+			(0.6, false),
+			(0.6, true),
+		]
+		.into_iter()
+		.enumerate()
+		{
+			input.pose.landmarks[15].visibility = visibility;
+			let frame = p.process_native_output_with_sequence(i as u64, i as u64 * 33_000_000, &input);
+			assert_eq!(
+				body_bone(&frame, HumanoidBone::LeftLowerArm).unwrap().state == SampleState::Valid,
+				live,
+				"sample {i}"
+			);
+			assert_eq!(body_bone(&frame, HumanoidBone::RightLowerArm).unwrap().state, SampleState::Valid);
+		}
+	}
+
+	#[test]
+	fn desk_occlusion_is_local_and_recovers_on_the_correct_output_side() {
+		for (mode, hidden, live, prefix) in [
+			("normal", HumanoidBone::LeftLowerArm, HumanoidBone::RightLowerArm, "left"),
+			("mirror-output", HumanoidBone::LeftLowerArm, HumanoidBone::RightLowerArm, "left"),
+			("swap-sides", HumanoidBone::RightLowerArm, HumanoidBone::LeftLowerArm, "right"),
+		] {
+			let mut processor = MediaPipePostProcessor::new(config_with_mirror(mode));
+			let mut input = observed_arms();
+			let before = processor.process_native_output_with_sequence(1, 0, &input);
+			let previous = body_bone(&before, hidden).unwrap();
+			// Presence stays at 1.0 even though the wrist is behind the desk.
+			input.pose.landmarks[15].visibility = 0.02;
+			input.pose.landmarks[15].x = 0.1;
+			input.pose.landmarks[16].x = 0.76;
+			let gap = processor.process_native_output_with_sequence(2, 100_000_000, &input);
+			let held = body_bone(&gap, hidden).unwrap();
+			assert_eq!(held.state, SampleState::Held);
+			assert_eq!(held.transform.rotation, previous.transform.rotation);
+			assert_eq!(body_bone(&gap, live).unwrap().state, SampleState::Valid);
+			assert_ne!(
+				body_bone(&gap, live).unwrap().transform.rotation,
+				body_bone(&before, live).unwrap().transform.rotation
+			);
+			assert!(gap.metadata.notes.contains(&format!("mediapipe.stability {prefix}_arm=held")));
+			assert!(!gap.signals.iter().any(|s| s.name.starts_with(&format!("arm.{prefix}."))));
+			for (seq, t) in (3..).zip([300, 350, 400]) {
+				let rest = processor.process_native_output_with_sequence(seq, t * 1_000_000, &input);
+				assert!(
+					rest.metadata
+						.notes
+						.contains(&format!("mediapipe.stability {prefix}_arm=rest_pose_hands_missing"))
+				);
+				assert_eq!(body_bone(&rest, live).unwrap().state, SampleState::Valid);
+				assert_eq!(body_bone(&rest, hidden).unwrap().state, SampleState::Fallback);
+			}
+			input.pose.landmarks[15].visibility = 1.0;
+			let first = processor.process_native_output_with_sequence(6, 415_000_000, &input);
+			assert!(
+				first
+					.metadata
+					.notes
+					.contains(&format!("mediapipe.stability {prefix}_arm=recovering"))
+			);
+			let stable = processor.process_native_output_with_sequence(7, 810_000_000, &input);
+			assert_eq!(body_bone(&stable, hidden).unwrap().state, SampleState::Valid);
+			assert!(!stable.metadata.notes.iter().any(|note| note.contains("_arm=recovering")));
+			assert_ne!(
+				body_bone(&first, hidden).unwrap().transform.rotation,
+				body_bone(&stable, hidden).unwrap().transform.rotation
+			);
+		}
+	}
+
+	#[test]
+	fn invisible_elbow_or_offscreen_wrist_is_not_rescued_by_world_points() {
+		for (i, lm) in [
+			(
+				13,
+				NativeLandmark {
+					visibility: 0.01,
+					..lm3(0.4, 0.55, 0.)
+				},
+			),
+			(15, lm3(0.4, 1.01, 0.)),
+			(15, lm3(-0.01, 0.7, 0.)),
+			(15, lm3(f32::NAN, 0.7, 0.)),
+			(
+				15,
+				NativeLandmark {
+					presence: 0.0,
+					..lm3(0.4, 0.7, 0.)
+				},
+			),
+		] {
+			let mut input = observed_arms();
+			input.pose.world_landmark_count = 17;
+			input.pose.world_landmarks = input.pose.landmarks;
+			input.pose.landmarks[i] = lm;
+			let mut processor = MediaPipePostProcessor::default();
+			let frame = processor.process_native_output_with_sequence(1, 0, &input);
+			assert!(!body_has_bone(&frame, HumanoidBone::LeftUpperArm));
+			assert!(body_has_bone(&frame, HumanoidBone::RightUpperArm));
+		}
+	}
+
+	#[test]
+	fn arm_loss_obeys_hold_deadline_and_drop_per_side() {
+		for mode in ["hold", "drop"] {
+			let mut config = MediaPipePostProcessConfig::default();
+			config.rules.lost_signal_arms_behavior = mode.into();
+			config.rules.lost_signal_arms_hold_seconds = 0.5;
+			let mut processor = MediaPipePostProcessor::new(config);
+			let mut input = observed_arms();
+			processor.process_native_output_with_sequence(1, 0, &input);
+			input.pose.landmarks[16].y = 1.1;
+			let gap = processor.process_native_output_with_sequence(2, 500_000_000, &input);
+			assert_eq!(
+				body_bone(&gap, HumanoidBone::RightUpperArm).map(|b| b.state),
+				(mode == "hold").then_some(SampleState::Held)
+			);
+			let expired = processor.process_native_output_with_sequence(3, 500_000_001, &input);
+			assert!(!body_has_bone(&expired, HumanoidBone::RightUpperArm));
+			assert!(body_has_bone(&expired, HumanoidBone::LeftUpperArm));
+		}
+	}
+
+	#[test]
+	fn no_recovery_window_never_divides_by_zero() {
+		assert_eq!(recovery_alpha(Some(5), 5, 0), None);
+	}
 	#[test]
 	fn pose_arm_output_stays_live_when_hands_are_missing() {
 		let input = ImageFrame::new_rgb8(7, 123, "file:test", 320, 240, vec![0; 320 * 240 * 3]).unwrap();
@@ -5308,6 +5796,10 @@ mod tests {
 			frame.metadata.notes.iter().all(|note| !note.contains("right_arm=held")),
 			"hand-inferred arm should remain live instead of being overwritten by stale hold"
 		);
+		assert!(!body_has_bone(&frame, HumanoidBone::LeftLowerArm));
+		native.hands.hands[0].landmarks[0].y = 1.05;
+		let offscreen = MediaPipePostProcessor::default().process_native_output(&input, &native);
+		assert!(!body_has_bone(&offscreen, HumanoidBone::RightLowerArm));
 	}
 
 	#[test]
@@ -5319,6 +5811,28 @@ mod tests {
 		assert!(rotation.y.abs() < 1e-5);
 		assert!((rotation.z - expected_z).abs() < 1e-5);
 		assert!((rotation.w - expected_w).abs() < 1e-5);
+	}
+
+	/// 版2 の決まり: 指も体と同じ軸。T の姿勢で、曲げれば下、親指側へ開けば前を向く。
+	#[test]
+	fn sent_fingers_use_the_axes_of_the_body() {
+		for (side, out) in [("left", -1.0_f32), ("right", 1.0)] {
+			let turned = |curl, spread| {
+				let Quatf { x, y, z, w } = to_body_axes(finger_joint_rotation(side, "index", "Proximal", curl, spread));
+				[
+					out * (1.0 - 2.0 * (y * y + z * z)),
+					out * 2.0 * (x * y + z * w),
+					out * 2.0 * (x * z - y * w),
+				]
+			};
+			assert!(turned(1.2, 0.0)[1] < -0.9, "{side} curl");
+			let mut landmarks = spread_test_landmarks();
+			if side == "left" {
+				landmarks.iter_mut().for_each(|p| p.x = -p.x);
+			}
+			let spread = finger_spread_radians(&landmarks, "index", 5, 6, side);
+			assert!(turned(0.0, spread)[2] > 0.1, "{side} spread {:?}", turned(0.0, spread));
+		}
 	}
 
 	#[test]
@@ -5702,20 +6216,40 @@ mod tests {
 	}
 
 	#[test]
+	fn a_visible_straight_gaze_is_as_certain_as_the_face() {
+		let input = ImageFrame::new_rgb8(7, 123, "file:test", 1, 1, vec![0, 0, 0]).unwrap();
+		let mut native = NativeMediaPipeOutput::default();
+		native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
+		native.face.confidence = 0.9;
+		native.face.blendshapes[0] = NativeFaceBlendshape {
+			name: "eyeLookOutLeft",
+			score: 0.02,
+		};
+		native.face.blendshape_count = 1;
+
+		let frame = MediaPipePostProcessor::default().process_native_output(&input, &native);
+		// 左右は、送り先の向きに直してから出る。
+		for (name, value) in EYE_SIGNALS.into_iter().zip([-0.02, 0.0, 0.0, 0.0]) {
+			let signal = frame.signals.iter().find(|signal| signal.name == name).expect(name);
+			assert_eq!(signal.value, MotionSignalValue::Scalar(value), "{name}");
+			assert_eq!((signal.confidence, signal.state), (0.9, SampleState::Valid), "{name}");
+		}
+		// 左目が外を見る = 本人の左 = -X。正面は +Z。
+		let left = frame.eyes.unwrap().left_gaze.unwrap();
+		assert!(left.direction.x < -0.005 && left.direction.z > 0.99, "{left:?}");
+		assert_eq!(left.confidence, 0.9);
+		assert_eq!(frame.parts.eyes.state, Some(SampleState::Inferred));
+	}
+
+	#[test]
 	fn native_face_without_eye_blendshapes_emits_neutral_eye_signals() {
 		let input = ImageFrame::new_rgb8(7, 123, "file:test", 1, 1, vec![0, 0, 0]).unwrap();
 		let mut native = NativeMediaPipeOutput::default();
 		native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
 		native.face.confidence = 0.9;
-		native.face.matrix_rows = 4;
-		native.face.matrix_cols = 4;
-		native.face.matrix[0] = 1.0;
-		native.face.matrix[5] = 1.0;
-		native.face.matrix[10] = 1.0;
 
 		let frame = MediaPipePostProcessor::default().process_native_output(&input, &native);
-		assert!(frame.signals.iter().any(|signal| signal.name == "eye.left.yaw"));
-		assert!(frame.signals.iter().any(|signal| signal.name == "eye.right.pitch"));
+		assert_unknown_gaze(&frame);
 	}
 
 	#[test]
@@ -5724,14 +6258,9 @@ mod tests {
 		let mut native = NativeMediaPipeOutput::default();
 		native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
 		native.face.confidence = 0.9;
-		native.face.matrix_rows = 4;
-		native.face.matrix_cols = 4;
-		native.face.matrix[0] = 1.0;
-		native.face.matrix[5] = 1.0;
-		native.face.matrix[10] = 1.0;
 		native.face.blendshape_count = 1;
 		native.face.blendshapes[0] = NativeFaceBlendshape {
-			name: fixed_name_bytes("mouthSmileLeft"),
+			name: "mouthSmileLeft",
 			score: 0.7,
 		};
 
@@ -5755,26 +6284,21 @@ mod tests {
 		let mut native = NativeMediaPipeOutput::default();
 		native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
 		native.face.confidence = 0.9;
-		native.face.matrix_rows = 4;
-		native.face.matrix_cols = 4;
-		native.face.matrix[0] = 1.0;
-		native.face.matrix[5] = 1.0;
-		native.face.matrix[10] = 1.0;
 		native.face.blendshape_count = 4;
 		native.face.blendshapes[0] = NativeFaceBlendshape {
-			name: fixed_name_bytes("eyeBlinkLeft"),
+			name: "eyeBlinkLeft",
 			score: 0.12,
 		};
 		native.face.blendshapes[1] = NativeFaceBlendshape {
-			name: fixed_name_bytes("eyeBlinkRight"),
+			name: "eyeBlinkRight",
 			score: 0.40,
 		};
 		native.face.blendshapes[2] = NativeFaceBlendshape {
-			name: fixed_name_bytes("eyeWideLeft"),
+			name: "eyeWideLeft",
 			score: 0.02,
 		};
 		native.face.blendshapes[3] = NativeFaceBlendshape {
-			name: fixed_name_bytes("mouthSmileLeft"),
+			name: "mouthSmileLeft",
 			score: 0.60,
 		};
 		let mut processor = MediaPipePostProcessor::new(MediaPipePostProcessConfig {
@@ -5788,6 +6312,19 @@ mod tests {
 		assert_signal_near(&frame.signals, "face.eyeBlinkRight", 0.0);
 		assert_signal_near(&frame.signals, "face.eyeWideLeft", 0.02 + 0.60 * 0.98);
 		assert_signal_near(&frame.signals, "face.mouthSmileLeft", 0.60);
+	}
+
+	fn assert_unknown_gaze(frame: &UNMotionFrame) {
+		for name in EYE_SIGNALS {
+			let signal = frame.signals.iter().find(|signal| signal.name == name).expect(name);
+			assert_eq!(
+				(&signal.value, signal.state),
+				(&MotionSignalValue::Scalar(0.0), SampleState::Inferred),
+				"{name}"
+			);
+		}
+		assert!(frame.eyes.is_none(), "an unseen gaze is not sent as straight ahead");
+		assert!(frame.parts.eyes.absence.is_some());
 	}
 
 	fn spread_test_landmarks() -> [Point3; HAND_LANDMARK_COUNT] {
@@ -5807,7 +6344,7 @@ mod tests {
 	}
 
 	#[test]
-	fn native_pose_head_fallback_keeps_eyes_valid_when_face_is_missing() {
+	fn eyes_return_to_the_front_as_inferred_when_face_is_missing() {
 		let input = ImageFrame::new_rgb8(7, 123, "file:test", 1, 1, vec![0, 0, 0]).unwrap();
 		let mut native = NativeMediaPipeOutput::default();
 		native.pose.landmark_count = 9;
@@ -5818,8 +6355,7 @@ mod tests {
 		native.pose.landmarks[8] = lm(0.28, 0.50);
 
 		let frame = MediaPipePostProcessor::default().process_native_output(&input, &native);
-		assert!(frame.signals.iter().any(|signal| signal.name == "eye.left.yaw"));
-		assert!(frame.signals.iter().any(|signal| signal.name == "eye.right.pitch"));
+		assert_unknown_gaze(&frame);
 	}
 
 	#[test]
@@ -5828,12 +6364,7 @@ mod tests {
 		let mut native = NativeMediaPipeOutput::default();
 		native.face.landmark_count = FACE_LANDMARK_COUNT as u32;
 		native.face.confidence = 1.0;
-		native.face.matrix_rows = 4;
-		native.face.matrix_cols = 4;
-		native.face.matrix[0] = 1.0;
-		native.face.matrix[5] = 1.0;
-		native.face.matrix[6] = 1.0;
-		native.face.matrix[10] = 1.0;
+		face_forward(&mut native.face, 0.0);
 		native.pose.landmark_count = 9;
 		native.pose.landmarks[0] = lm(0.50, 0.45);
 		native.pose.landmarks[2] = lm(0.60, 0.50);
@@ -5875,6 +6406,18 @@ mod tests {
 		assert!(target.z > -0.9);
 		assert!(target.z < 0.9);
 		assert!(target.x.abs() < 0.5);
+	}
+
+	/// 正面を向いた顔。`nose_drop` は、目から口までのどこに鼻があるか。
+	fn face_forward(face: &mut NativeFace, nose_drop: f32) {
+		face.landmarks[1] = lm(0.50, 0.40 + 0.22 * nose_drop);
+		face.landmarks[33] = lm(0.42, 0.40);
+		face.landmarks[263] = lm(0.58, 0.40);
+		face.landmarks[152] = lm(0.50, 0.80);
+		face.landmarks[234] = lm(0.32, 0.55);
+		face.landmarks[454] = lm(0.68, 0.55);
+		face.landmarks[61] = lm(0.45, 0.62);
+		face.landmarks[291] = lm(0.55, 0.62);
 	}
 
 	fn lm(x: f32, y: f32) -> NativeLandmark {
@@ -5950,3 +6493,9 @@ mod tests {
 		assert!((value - expected).abs() < 0.0001, "signal {name} expected {expected}, got {value}");
 	}
 }
+
+#[cfg(test)]
+mod arm_visibility_test;
+
+#[cfg(test)]
+mod head_budget_test;

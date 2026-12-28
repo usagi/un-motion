@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use un_motion_frame::{BoneSample, HumanoidPose, UNMotionFrame};
 
+mod camera_care;
 pub mod control;
+mod recognition_worker;
 pub mod runtime_host;
 pub mod server;
 pub mod tray;
@@ -16,7 +18,7 @@ pub use server::{configure_api, run_api_server};
 pub use tray::{TrayOptions, run_core_with_tray};
 
 // Profile schema は別 crate に分離した。Core の HTTP ハンドラ等から参照しやすいよう
-// ここで re-export する。Supervisor 側は直接 `un-motion-profile-schema` を依存して
+// ここで re-export する。アプリの窓側は直接 `un-motion-profile-schema` を依存して
 // core を引かない構成にする。
 pub use un_motion_profile_schema::{
 	CoreProfile, CoreProfileDocument, CoreProfileDocumentProfile, CoreProfileDocumentSource, CoreProfileDocumentStore,

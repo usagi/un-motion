@@ -98,6 +98,8 @@ impl FileVideoInputSource {
 			args.extend(["-stream_loop".to_string(), "-1".to_string()]);
 		}
 		args.extend([
+			// 動画の時間どおりに進める。付けないと、読める限りの速さで流れてしまう。
+			"-re".to_string(),
 			"-i".to_string(),
 			config.path.display().to_string(),
 			"-vf".to_string(),

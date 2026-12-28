@@ -7,23 +7,16 @@ use anyhow::{Context, bail};
 use rosc::{OscMessage, OscPacket, OscType};
 use serde::Serialize;
 use serde_json::json;
-use un_motion_engine_mediapipe_native::{NativeMediaPipeEngineConfig, NativeMediaPipeImageEngine};
 use un_motion_engine_mediapipe_post_process::{MediaPipePostProcessConfig, MediaPipePostProcessRules, MediaPipePostProcessor};
 use un_motion_input_file_image::FileImageInputSource;
 use un_motion_interfaces::ImageInputSource;
-use un_motion_mediapipe_native::{
-	NativeFace, NativeMediaPipeOptions, NativePose, RUNNING_MODE_IMAGE, RUNNING_MODE_LIVE_STREAM, RUNNING_MODE_VIDEO,
-	resolve_media_pipe_root, resolve_native_dir,
-};
+use un_motion_mediapipe_native::{Effort, NativeFace, NativeMediaPipeImageEngine, NativeMediaPipeOutput, NativePose, Parts};
 use un_motion_output_vmc::vmc_packets_for_frame;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PipelineProbeSummary {
 	image: String,
-	dll: String,
-	running_mode: String,
-	holistic: bool,
 	rule_preset: String,
 	head_source: String,
 	eye_open_bias: f32,
@@ -47,7 +40,6 @@ struct PipelineProbeSummary {
 #[serde(rename_all = "camelCase")]
 struct RuleSummary {
 	head_from_pose: bool,
-	head_from_face_matrix: bool,
 	head_reconcile: bool,
 	neutral_eye_fallback: bool,
 	hand_camera_target: bool,
@@ -122,10 +114,6 @@ struct FaceMetricSummary {
 
 struct Args {
 	image: PathBuf,
-	media_pipe_root: PathBuf,
-	dll: Option<PathBuf>,
-	running_mode: String,
-	holistic: bool,
 	rule_preset: String,
 	head_source: HeadSourceMode,
 	camera_diagonal_view_angle_deg: f32,
@@ -147,29 +135,13 @@ fn main() -> anyhow::Result<()> {
 		.image
 		.canonicalize()
 		.with_context(|| format!("failed to resolve image {}", args.image.display()))?;
-	let media_pipe_input = absolutize(&original_cwd, &args.media_pipe_root)
-		.canonicalize()
-		.with_context(|| format!("failed to resolve media pipe root {}", args.media_pipe_root.display()))?;
-	let media_pipe_root = resolve_media_pipe_root(&media_pipe_input)?;
-	let native_dir = resolve_native_dir(&media_pipe_input, &media_pipe_root);
-	let dll_path = args.dll.unwrap_or_else(|| native_dir.join("un-motion-mediapipe.dll"));
-	let dll_path = absolutize(&original_cwd, &dll_path)
-		.canonicalize()
-		.with_context(|| format!("failed to resolve DLL {}", dll_path.display()))?;
 	let output_vmc = args.output_vmc.as_ref().map(|path| absolutize(&original_cwd, path));
-	configure_native_env(&media_pipe_root)?;
 
 	let mut input = FileImageInputSource::open_once(&image_path)?;
 	let image = input.next_image_frame()?.context("file image input emitted no frame")?;
 	let mut rules = rules_for_preset(&args.rule_preset)?;
 	apply_head_source_rules(&mut rules, args.head_source);
-	let mut engine = NativeMediaPipeImageEngine::open_dll(
-		&dll_path,
-		NativeMediaPipeEngineConfig {
-			options: native_options(&args.running_mode, args.holistic)?,
-			include_gestures: false,
-		},
-	)?;
+	let mut engine = NativeMediaPipeImageEngine::new(Parts { face: true, hands: true }, Effort::FULL);
 	let mut native = engine.process_rgb_frame(&image)?;
 	apply_head_source_native_mask(&mut native, args.head_source);
 	let mut post_processor = MediaPipePostProcessor::new(MediaPipePostProcessConfig {
@@ -190,9 +162,6 @@ fn main() -> anyhow::Result<()> {
 	let source = frame.sources.first();
 	let summary = PipelineProbeSummary {
 		image: image_path.display().to_string(),
-		dll: dll_path.display().to_string(),
-		running_mode: args.running_mode,
-		holistic: args.holistic,
 		rule_preset: args.rule_preset,
 		head_source: args.head_source.as_str().to_string(),
 		eye_open_bias: args.eye_open_bias,
@@ -220,7 +189,7 @@ fn main() -> anyhow::Result<()> {
 		body: BodySummary::from(frame.body.as_ref()),
 		left_hand: HandSummary::from(frame.left_hand.as_ref()),
 		right_hand: HandSummary::from(frame.right_hand.as_ref()),
-		face_metrics: face_metric_summary(primary_face(&native)),
+		face_metrics: face_metric_summary(&native.face),
 		notes: frame.metadata.notes,
 		output_vmc: output_vmc.as_ref().map(|path| path.display().to_string()),
 	};
@@ -231,10 +200,6 @@ fn main() -> anyhow::Result<()> {
 impl Args {
 	fn parse() -> anyhow::Result<Self> {
 		let mut image = None;
-		let mut media_pipe_root = PathBuf::from(".");
-		let mut dll = None;
-		let mut running_mode = "image".to_string();
-		let mut holistic = false;
 		let mut rule_preset = "stable".to_string();
 		let mut head_source = HeadSourceMode::All;
 		let mut camera_diagonal_view_angle_deg = 70.0_f32;
@@ -244,10 +209,6 @@ impl Args {
 		while let Some(arg) = args.next() {
 			match arg.as_str() {
 				"--image" => image = args.next().map(PathBuf::from),
-				"--media-pipe-root" => media_pipe_root = args.next().map(PathBuf::from).context("missing --media-pipe-root value")?,
-				"--dll" => dll = args.next().map(PathBuf::from),
-				"--running-mode" => running_mode = args.next().context("missing --running-mode value")?,
-				"--holistic" => holistic = true,
 				"--rule-preset" => rule_preset = args.next().context("missing --rule-preset value")?,
 				"--head-source" => {
 					let value = args.next().context("missing --head-source value")?;
@@ -272,10 +233,6 @@ impl Args {
 		let image = image.context("missing --image path")?;
 		Ok(Self {
 			image,
-			media_pipe_root,
-			dll,
-			running_mode,
-			holistic,
 			rule_preset,
 			head_source,
 			camera_diagonal_view_angle_deg: camera_diagonal_view_angle_deg.clamp(30.0, 170.0),
@@ -287,7 +244,7 @@ impl Args {
 
 fn print_usage() {
 	eprintln!(
-		"usage: un-motion-native-image-pipeline-probe --image path [--media-pipe-root .] [--dll path] [--running-mode image|video|live-stream] [--holistic] [--rule-preset stable|diagnostic-minimal|vmc-compare] [--head-source all|face|pose] [--fov degrees] [--eye-open-bias 0..1] [--output-vmc out.jsonl]"
+		"usage: un-motion-native-image-pipeline-probe --image path [--rule-preset stable|diagnostic-minimal|vmc-compare] [--head-source all|face|pose] [--fov degrees] [--eye-open-bias 0..1] [--output-vmc out.jsonl]"
 	);
 }
 
@@ -295,7 +252,7 @@ impl HeadSourceMode {
 	fn parse(value: &str) -> anyhow::Result<Self> {
 		match value {
 			"all" => Ok(Self::All),
-			"face" | "face-matrix" => Ok(Self::Face),
+			"face" => Ok(Self::Face),
 			"pose" | "pose-world" => Ok(Self::Pose),
 			_ => bail!("unsupported --head-source {value}; expected all, face, or pose"),
 		}
@@ -318,32 +275,21 @@ fn apply_head_source_rules(rules: &mut MediaPipePostProcessRules, mode: HeadSour
 			rules.head_reconcile = false;
 		}
 		HeadSourceMode::Pose => {
-			rules.head_from_face_matrix = false;
 			rules.head_reconcile = false;
 			rules.neutral_eye_fallback = false;
 		}
 	}
 }
 
-fn apply_head_source_native_mask(native: &mut un_motion_mediapipe_native::NativeMediaPipeOutput, mode: HeadSourceMode) {
+fn apply_head_source_native_mask(native: &mut NativeMediaPipeOutput, mode: HeadSourceMode) {
 	match mode {
 		HeadSourceMode::All => {}
 		HeadSourceMode::Face => {
 			native.pose = NativePose::default();
-			native.holistic.pose = NativePose::default();
 		}
 		HeadSourceMode::Pose => {
 			native.face = NativeFace::default();
-			native.holistic.face = NativeFace::default();
 		}
-	}
-}
-
-fn primary_face(native: &un_motion_mediapipe_native::NativeMediaPipeOutput) -> &NativeFace {
-	if native.holistic.face.landmark_count > 0 {
-		&native.holistic.face
-	} else {
-		&native.face
 	}
 }
 
@@ -400,7 +346,6 @@ impl From<&MediaPipePostProcessRules> for RuleSummary {
 	fn from(rules: &MediaPipePostProcessRules) -> Self {
 		Self {
 			head_from_pose: rules.head_from_pose,
-			head_from_face_matrix: rules.head_from_face_matrix,
 			head_reconcile: rules.head_reconcile,
 			neutral_eye_fallback: rules.neutral_eye_fallback,
 			hand_camera_target: rules.hand_camera_target,
@@ -496,55 +441,6 @@ impl HandSummary {
 				.collect(),
 		}
 	}
-}
-
-fn native_options(mode: &str, holistic: bool) -> anyhow::Result<NativeMediaPipeOptions> {
-	let mut options = match mode.to_ascii_lowercase().as_str() {
-		"image" => NativeMediaPipeOptions {
-			running_mode: RUNNING_MODE_IMAGE,
-			..NativeMediaPipeOptions::desktop_video()
-		},
-		"video" => NativeMediaPipeOptions {
-			running_mode: RUNNING_MODE_VIDEO,
-			..NativeMediaPipeOptions::desktop_video()
-		},
-		"live" | "live-stream" | "live_stream" | "livestream" => NativeMediaPipeOptions {
-			running_mode: RUNNING_MODE_LIVE_STREAM,
-			..NativeMediaPipeOptions::desktop_video()
-		},
-		other => bail!("unsupported running mode: {other}"),
-	};
-	if holistic {
-		options.enable_pose = 1;
-		options.enable_hands = 1;
-		options.enable_face = 1;
-		options.enable_gestures = 0;
-		options.enable_holistic = 1;
-	}
-	Ok(options)
-}
-
-fn configure_native_env(media_pipe_root: &Path) -> anyhow::Result<()> {
-	let pose_model = media_pipe_root.join("models/pose_landmarker_lite.task");
-	let hand_model = media_pipe_root.join("models/hand_landmarker.task");
-	let face_model = media_pipe_root.join("models/face_landmarker.task");
-	let holistic_model = media_pipe_root.join("models/holistic_landmarker.task");
-	for path in [&pose_model, &hand_model, &face_model, &holistic_model] {
-		if !path.exists() {
-			bail!("missing MediaPipe model: {}", path.display());
-		}
-	}
-	unsafe {
-		env::set_var("UN_MOTION_MEDIAPIPE_MODEL", pose_model);
-		env::set_var("UN_MOTION_MEDIAPIPE_HAND_MODEL", hand_model);
-		env::set_var("UN_MOTION_MEDIAPIPE_FACE_MODEL", face_model);
-		env::set_var("UN_MOTION_MEDIAPIPE_HOLISTIC_MODEL", holistic_model);
-		env::set_var("UN_MOTION_MEDIAPIPE_QUIET", "1");
-		env::set_var("UN_MOTION_MEDIAPIPE_LOG_LEVEL", "3");
-		env::set_var("TF_CPP_MIN_LOG_LEVEL", "3");
-		env::set_var("GLOG_minloglevel", "2");
-	}
-	Ok(())
 }
 
 fn absolutize(base: &Path, path: &Path) -> PathBuf {

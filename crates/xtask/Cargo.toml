@@ -17,7 +17,9 @@ toml = "0.8"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rosc = "0.10"
-un-motion-frame = "1.1.0"
-un-motion-frame-zenoh = "1.0"
+un-motion-frame = { workspace = true }
+un-motion-frame-zenoh = { workspace = true }
 un-motion-input-vmc = { path = "../un-motion-input-vmc" }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+unpm-build = { workspace = true }
+semver = "1"

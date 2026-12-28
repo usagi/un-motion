@@ -7,6 +7,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# カメラの画像をファイルに書く診断。配布版では必ず切る。
+diagnostic-images = []
+
 [dependencies]
 anyhow.workspace = true
 tracing.workspace = true

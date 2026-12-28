@@ -1,6 +1,6 @@
 # Pose fixtures
 
-このディレクトリには、MediaPipe Native + post-process の静止画回帰確認に使うポージング画像を置く。
+このディレクトリには、映像の認識 + post-process の静止画回帰確認に使うポージング画像を置く。
 
 | ファイル | 用途 |
 | --- | --- |
@@ -19,7 +19,7 @@
 
 `fixtures.toml` で各画像の用途とHead信号の確認条件を管理する。正面画像は `head.yaw` / `head.pitch` / `head.roll` の絶対値を確認し、横向きや右上向きの画像は診断値として出力する。
 
-MediaPipe Native DLL と model がローカルにある環境では、次のコマンドで一括 probe できる。
+次のコマンドで一括して確かめられる。
 
 ```powershell
 cargo xtask mediapipe pose-fixtures
@@ -37,4 +37,4 @@ Head推定の調査では、`--head-diagnostics` を付けると `all` / `face` 
 cargo xtask mediapipe pose-fixtures --head-diagnostics
 ```
 
-この確認は native MediaPipe 依存のため、通常の unit test には含めない。
+この確認は通常の unit test には含めない。

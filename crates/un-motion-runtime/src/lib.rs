@@ -1,21 +1,27 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 mod cadence;
+mod face_tap;
+mod figure;
 mod ifacialmocap_unmotion_source;
 mod modifier;
 mod output;
+mod record_tap;
+mod replay_source;
 mod signal_enrich;
 mod unmotion;
 mod vmc_unmotion_source;
 mod zenoh_output;
 
 pub use cadence::OutputCadence;
+pub use face_tap::FaceTap;
+pub use figure::{Figure, FigureFace, FigureHead, FigurePoints, FigureTap, HeadPoints};
 pub use ifacialmocap_unmotion_source::IfacialMocapUnmotionSource;
 pub use modifier::{
 	BoneFilterStage, BoneSubsetConfig, MirrorConfig, MirrorMode, MirrorStage, ModifierConfig, ModifierPipeline, ModifierStage,
@@ -27,16 +33,22 @@ pub use output::{
 	VmcOutputWorkerHandle, VrcOscOutputCommand, VrcOscOutputConfig, VrcOscOutputEvent, VrcOscOutputFrame, VrcOscOutputStats,
 	VrcOscOutputWorker, VrcOscOutputWorkerHandle, spawn_file_output_worker, spawn_vmc_output_worker, spawn_vrc_osc_output_worker,
 };
+pub use record_tap::RecordTap;
+pub use replay_source::ReplaySource;
+pub use un_motion_frame_zenoh::lan::Code as LanCode;
+use un_motion_interfaces::CameraNotice;
+pub use un_motion_microphone::Config as MicrophoneConfig;
+pub use un_motion_record::clip::Play;
 pub use unmotion::{
 	LatestMotionFrame, LatestMotionFrameSlot, LatestMotionFrameStreamWorkerHandle, MotionFrameSource, MotionFrameStreamConfig,
 	MotionFrameStreamPoll, MotionFrameStreamWorker, MotionFrameStreamWorkerHandle, MotionFrameStreamWorkerMessage,
-	apply_unmotion_frame_to_stream_state, spawn_latest_motion_frame_stream_worker, spawn_motion_frame_stream_worker,
-	stream_state_from_unmotion_frame,
+	apply_unmotion_frame_to_stream_state, spawn_latest_motion_frame_stream_worker, spawn_microphone_stream_worker,
+	spawn_motion_frame_stream_worker, stream_state_from_unmotion_frame,
 };
 pub use vmc_unmotion_source::{VmcUnmotionSource, humanoid_bone_from_name, vmc_input_frame_to_unmotion_frame};
 pub use zenoh_output::{
-	ZenohOutputCommand, ZenohOutputConfig, ZenohOutputEvent, ZenohOutputFrame, ZenohOutputStats, ZenohOutputWorker,
-	ZenohOutputWorkerHandle, spawn_zenoh_output_worker, vmc_bone_name_to_humanoid_bone,
+	LanOutput, LanState, ZenohOutputCommand, ZenohOutputConfig, ZenohOutputEvent, ZenohOutputFrame, ZenohOutputStats, ZenohOutputWorker,
+	ZenohOutputWorkerHandle, as_sent, spawn_zenoh_output_worker, vmc_bone_name_to_humanoid_bone,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -115,9 +127,9 @@ impl RuntimeSnapshot {
 
 /// Capturer の出力ステージ (Zenoh / VMC) のテレメトリ集約。
 ///
-/// Phase E で「送信側で詰まっているのか / 受信側で届いていないのか」を Supervisor から
+/// Phase E で「送信側で詰まっているのか / 受信側で届いていないのか」をアプリの窓から
 /// 目視で切り分けるために導入した。`RuntimeSnapshot` に埋め込まれ、`/api/runtime/snapshot`
-/// から Supervisor 経由で GUI まで届く。
+/// からアプリの窓経由で GUI まで届く。
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct OutputTelemetry {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,7 +140,7 @@ pub struct OutputTelemetry {
 	pub vrc_osc: Option<VrcOscOutputTelemetry>,
 	/// 各 source / engine ステージから集めた累積カウンタ。Capturer の runtime loop
 	/// は `refresh_source_telemetry()` で `Arc<SourceStageAtomics>` を `load(Relaxed)`
-	/// するだけなので、source 側 worker と排他にならない (ロックフリー)。Supervisor 側
+	/// するだけなので、source 側 worker と排他にならない (ロックフリー)。アプリの窓側
 	/// で前回サンプルとの差分から FPS を算出する。
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub sources: Vec<SourceStageTelemetry>,
@@ -140,7 +152,7 @@ pub struct OutputTelemetry {
 /// として公開する。worker thread は `fetch_add(Relaxed)` で更新し、runtime loop は
 /// `load(Relaxed)` で読むだけなので mutex / channel が不要。
 ///
-/// FPS の計算は Supervisor 側で「2 サンプル間の差 / 経過秒数」で行う。Capturer 内では
+/// FPS の計算はアプリの窓側で「2 サンプル間の差 / 経過秒数」で行う。Capturer 内では
 /// 単純な monotonically increasing なカウンタを公開するだけにとどめる。
 #[derive(Debug, Default)]
 pub struct SourceStageAtomics {
@@ -161,16 +173,14 @@ pub struct SourceStageAtomics {
 	pub non_vmc_dropped: AtomicU64,
 	/// 入力 backend が報告する実 source fps。小数を避けるため milli-fps で保持する。
 	pub observed_source_fps_milli: AtomicU64,
-	/// MediaPipe LIVE_STREAM の native callback 累積数。複数 branch が有効な場合は、
-	/// そのフレーム成立を律速する branch の callback 数を入れる。
-	pub native_callbacks: AtomicU64,
-	/// MediaPipe LIVE_STREAM に submit した累積数。複数 branch が有効な場合は、
-	/// フレーム成立を律速する branch と同じ branch の submit 数を入れる。
-	pub native_submissions: AtomicU64,
-	/// MediaPipe LIVE_STREAM submit が error status を返した累積数。
-	pub native_submission_errors: AtomicU64,
-	/// LIVE_STREAM poll が「まだ新しい callback がない」と返した回数。
-	pub live_stream_poll_misses: AtomicU64,
+	/// 認識に渡した画像の数。
+	pub submitted: AtomicU64,
+	/// 認識が終わった画像の数。`submitted` との差は、追いつかずに飛ばした数。
+	pub recognized: AtomicU64,
+	/// カメラの写り方で困っている事。`CameraNotice::bit` の集まり。
+	pub notices: AtomicU32,
+	/// 1 回だけの再生が、終わりまで来た。
+	pub finished: AtomicBool,
 }
 
 impl SourceStageAtomics {
@@ -182,10 +192,14 @@ impl SourceStageAtomics {
 			decode_errors: self.decode_errors.load(Ordering::Relaxed),
 			non_vmc_dropped: self.non_vmc_dropped.load(Ordering::Relaxed),
 			observed_source_fps_milli: self.observed_source_fps_milli.load(Ordering::Relaxed),
-			native_callbacks: self.native_callbacks.load(Ordering::Relaxed),
-			native_submissions: self.native_submissions.load(Ordering::Relaxed),
-			native_submission_errors: self.native_submission_errors.load(Ordering::Relaxed),
-			live_stream_poll_misses: self.live_stream_poll_misses.load(Ordering::Relaxed),
+			submitted: self.submitted.load(Ordering::Relaxed),
+			recognized: self.recognized.load(Ordering::Relaxed),
+			notices: {
+				let on = self.notices.load(Ordering::Relaxed);
+				CameraNotice::ALL.into_iter().filter(|n| on & n.bit() != 0).collect()
+			},
+			finished: self.finished.load(Ordering::Relaxed),
+			recorded_ms: 0,
 		}
 	}
 }
@@ -206,19 +220,22 @@ pub struct SourceStageCounters {
 	#[serde(default)]
 	pub observed_source_fps_milli: u64,
 	#[serde(default)]
-	pub native_callbacks: u64,
+	pub submitted: u64,
 	#[serde(default)]
-	pub native_submissions: u64,
+	pub recognized: u64,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub notices: Vec<CameraNotice>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub finished: bool,
+	/// いま録っている長さ。録っていない間は 0。
 	#[serde(default)]
-	pub native_submission_errors: u64,
-	#[serde(default)]
-	pub live_stream_poll_misses: u64,
+	pub recorded_ms: u64,
 }
 
 /// 1 つの source / engine ステージから集めたテレメトリ。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceStageTelemetry {
-	/// ステージ種別。Supervisor の UI 上の表示に使う。例: `vmc-receive`,
+	/// ステージ種別。アプリの窓の UI 上の表示に使う。例: `vmc-receive`,
 	/// `webcam-directshow`, `webcam-mediafoundation`, `mediapipe`.
 	pub kind: String,
 	/// 所属 stream の id (`StreamId.0`)。
@@ -238,6 +255,11 @@ pub struct SourceTelemetryHandle {
 	pub source_id: String,
 	pub atomics: Arc<SourceStageAtomics>,
 	pub debug: Arc<SourceDebugRecorder>,
+	/// 画面に描くための点。読み手がいる間だけ、推定エンジンが書く。
+	pub figure: Arc<FigureTap>,
+	/// その人の表情の幅を測るための、合わせる前の値。
+	pub face: Arc<FaceTap>,
+	pub record: Arc<RecordTap>,
 }
 
 impl SourceTelemetryHandle {
@@ -247,7 +269,15 @@ impl SourceTelemetryHandle {
 			source_id: source_id.into(),
 			atomics: Arc::new(SourceStageAtomics::default()),
 			debug: Arc::new(SourceDebugRecorder::default()),
+			figure: Arc::default(),
+			face: Arc::default(),
+			record: Arc::default(),
 		}
+	}
+
+	/// カメラや画像から推定している入力か。VMC や iFacialMocap の受信は点を持たない。
+	pub fn from_camera(&self) -> bool {
+		!self.kind.ends_with("-receive")
 	}
 
 	pub fn snapshot_with_stream(&self, stream_id: impl Into<String>) -> SourceStageTelemetry {
@@ -255,7 +285,10 @@ impl SourceTelemetryHandle {
 			kind: self.kind.clone(),
 			stream_id: stream_id.into(),
 			source_id: self.source_id.clone(),
-			counters: self.atomics.snapshot(),
+			counters: SourceStageCounters {
+				recorded_ms: self.record.length().as_millis() as u64,
+				..self.atomics.snapshot()
+			},
 		}
 	}
 }
@@ -323,6 +356,12 @@ pub struct ZenohOutputTelemetry {
 	/// 起動時に確定する `base_key_expr` (例: `unmotion/v1/...`)。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub base_key_expr: Option<String>,
+	/// 別の PC がつなぐ住所。待っている間だけ入る。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lan_address: Option<String>,
+	/// 別の PC を待てなかった理由。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lan_error: Option<String>,
 	/// 累積送信フレーム数。
 	#[serde(default)]
 	pub sent_frames: u64,

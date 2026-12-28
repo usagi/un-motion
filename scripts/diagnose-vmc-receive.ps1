@@ -3,7 +3,7 @@
 # ============================================================================
 #
 # 用途:
-#   Supervisor から Capturer を Launch した状態で別ターミナルで実行する。
+#   アプリの窓から Capturer を Launch した状態で別ターミナルで実行する。
 #   「Waidayo / VSeeFace / iPad から VMC datagram は来ているか? 来ているのに
 #   Capturer の `VMC receive engine received first inbound UDP datagram`
 #   ログが出ない場合の切り分け」を一発で行う。
@@ -19,7 +19,7 @@
 #     (NIC まで届いているのに Capturer に上がらないなら Firewall 確定)
 #
 # 使い方:
-#   * Supervisor から Waidayo profile で Capturer を Launch (Capturer が
+#   * アプリの窓から Waidayo profile で Capturer を Launch (Capturer が
 #     192.0.2.20:39540 で listen 中の状態にする)
 #   * 別 PowerShell (Administrator 必要) で:
 #       pwsh -File scripts\diagnose-vmc-receive.ps1 -ListenAddr 192.0.2.20:39540

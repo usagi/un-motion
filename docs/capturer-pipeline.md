@@ -10,10 +10,10 @@ Capturer の処理経路は次の 1 本。
 Input -> Engine -> UNMotionFrame -> Modifier -> Output
 ```
 
-MediaPipe Native の場合、Engine は推論と post-process の両方を含む。
+カメラ・画像・動画の場合、Engine は推論と post-process の両方を含む。
 
 ```text
-Image input -> MediaPipe Native -> MediaPipe post-process -> UNMotionFrame
+Image input -> 認識 -> MediaPipe post-process -> UNMotionFrame
            -> Modifier -> Output(UNMF/Z, VMC/UDP, VRC (VRCFT) / OSC)
 ```
 

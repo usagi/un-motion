@@ -1,41 +1,32 @@
 [workspace]
 members = [
+	"crates/un-motion-lipsync",
+	"crates/un-motion-microphone",
 	"crates/un-motion-core",
 	"crates/un-motion-capturer",
 	"crates/un-motion-profile-schema",
 	"crates/un-motion-interfaces",
-	"crates/un-motion-config",
 	"crates/un-motion-pipeline",
 	"crates/un-motion-mediapipe-native",
-	"crates/un-motion-engine-mediapipe-native",
 	"crates/un-motion-engine-mediapipe-post-process",
-	"crates/un-motion-engine-mediapipe-types",
 	"crates/un-motion-input-file-image",
 	"crates/un-motion-input-file-video",
 	"crates/un-motion-input-ifacialmocap",
 	"crates/un-motion-input-vmc",
 	"crates/un-motion-input-webcam-directshow",
-	"crates/un-motion-input-webcam-nokhwa",
 	"crates/un-motion-output-vmc",
 	"crates/un-motion-output-vrc-osc",
-	"crates/un-motion-output-debug",
 	"crates/un-motion-record",
 	"crates/un-motion-runtime",
-	"crates/un-motion-core-client",
 	"crates/xtask",
-	"apps/un-motion-supervisor/src-tauri",
+	"apps/un-motion",
 ]
-# `cargo build` / `cargo run` (引数なし) は Phase D 以降の推奨経路である
-# un-motion-supervisor を対象にする。Capturer は Supervisor が `target/`
-# 配下から自動検出して spawn する (見つからない場合は `cargo run -p
-# un-motion-capturer` に内部 fallback) ため、default-members には含めない。
-# Workspace 全体をビルドしたいときは `cargo build --workspace`、Capturer
-# を事前ビルドして fallback を避けたいときは `cargo build -p un-motion-capturer`。
-default-members = ["apps/un-motion-supervisor/src-tauri"]
+# 引数なしの `cargo build` は窓だけを作る。本体は `cargo build -p un-motion-capturer`。
+default-members = ["apps/un-motion"]
 resolver = "3"
 
 [workspace.package]
-version = "1.4.0"
+version = "2.0.0-beta.1"
 edition = "2024"
 authors = ["usagi / USAGI.NETWORK"]
 license = "MIT"
@@ -45,12 +36,19 @@ repository = "https://github.com/usagi/un-motion"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
-thiserror = "2"
 toml = "0.8"
 tempfile = "3"
 winresource = "0.1"
+un-motion-frame = { version = "=2.0.0" }
+un-motion-frame-zenoh = { version = "=2.0.0", features = ["local-pipe"] }
+unuit = { version = "=2.1.0", default-features = false }
+unuit-ui = { version = "=4.2.0", default-features = false }
+un-packagemanager = "=2.3.0"
+unpm-build = "=2.1.1"
 
 [patch.crates-io]
 ccap-rs = { path = "third_party/ccap-rs" }
-# Upstream c704261c: do not hold input locks across reentrant Win32 message peeks.
-tao = { path = "third_party/tao" }
+
+# 認識の計算は、最適化しないと数十倍遅い。開発ビルドでも試せるようにする。
+[profile.dev.package.un-motion-mediapipe-native]
+opt-level = 3

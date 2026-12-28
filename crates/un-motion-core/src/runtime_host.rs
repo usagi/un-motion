@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{
 	Arc,
@@ -12,17 +12,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
+use un_motion_engine_mediapipe_post_process::{FaceFit, FaceSample};
 use un_motion_frame::UNMotionFrame;
 use un_motion_frame_zenoh::TopicMode;
 use un_motion_profile_schema::{
-	CoreProfileDocument, CoreProfileDocumentProfile, CoreProfileDocumentSource, DEFAULT_UNMFZ_TCP_PORT, ProfileMediaPipeAdvancedSettings,
-	ProfileModifierSettings, ProfilePipelineComponents, ProfileRuntimeSettings,
+	CoreProfileDocument, CoreProfileDocumentProfile, CoreProfileDocumentSource, ProfileMediaPipeAdvancedSettings, ProfileModifierSettings,
+	ProfilePipelineComponents, ProfileRuntimeSettings,
 };
 use un_motion_runtime::{
-	LatestMotionFrame, LatestMotionFrameStreamWorkerHandle, MirrorMode, ModifierConfig, ModifierPipeline, MotionFrameStreamConfig,
-	OutputCadence, OutputTelemetry, ProfileId, RuntimeSnapshot, RuntimeState, SmoothingPreset, StreamId, StreamState, VmcOutputConfig,
-	VmcOutputEvent, VmcOutputTelemetry, VmcOutputWorkerHandle, VrcOscOutputConfig, VrcOscOutputEvent, VrcOscOutputTelemetry,
-	VrcOscOutputWorkerHandle, ZenohOutputConfig, ZenohOutputEvent, ZenohOutputTelemetry, ZenohOutputWorkerHandle,
+	Figure, LanCode, LanOutput, LatestMotionFrame, LatestMotionFrameStreamWorkerHandle, MirrorMode, ModifierConfig, ModifierPipeline,
+	MotionFrameStreamConfig, OutputCadence, OutputTelemetry, ProfileId, RuntimeSnapshot, RuntimeState, SmoothingPreset, StreamId,
+	StreamState, VmcOutputConfig, VmcOutputEvent, VmcOutputTelemetry, VmcOutputWorkerHandle, VrcOscOutputConfig, VrcOscOutputEvent,
+	VrcOscOutputTelemetry, VrcOscOutputWorkerHandle, ZenohOutputConfig, ZenohOutputEvent, ZenohOutputTelemetry, ZenohOutputWorkerHandle,
 	spawn_latest_motion_frame_stream_worker, spawn_vmc_output_worker, spawn_vrc_osc_output_worker, spawn_zenoh_output_worker,
 };
 
@@ -62,6 +63,8 @@ pub(crate) struct CoreRuntimeConfig {
 	pub vrc_osc_output: Option<CoreVrcOscOutputConfig>,
 	pub zenoh_output: Option<CoreZenohOutputConfig>,
 	pub frame_streams: Vec<CoreMotionFrameStreamConfig>,
+	/// どの届け先にも同じ物をかける。届け先が無い時の記録にも使う。
+	pub modifier: ModifierConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,10 +87,14 @@ pub(crate) struct CoreVrcOscOutputConfig {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CoreZenohOutputConfig {
+	pub microphone: un_motion_runtime::MicrophoneConfig,
 	pub base_key_expr: String,
 	pub topic_mode: CoreZenohTopicMode,
 	pub stream_id: Option<String>,
 	pub producer: Option<String>,
+	pub v1: bool,
+	/// 同じ合言葉を持つ別の PC も待つ時だけ。
+	pub lan: Option<LanOutput>,
 	pub listen_endpoint: Option<String>,
 	/// Profile の `runtime_selection.modifier.*_enabled` から派生する Modifier 設定。
 	/// VMC/UDP と UNMF/Z は同じ `UNMotionFrame` に同じ Modifier を適用する。
@@ -148,18 +155,18 @@ pub(crate) struct CoreMotionFrameStreamConfig {
 	pub input_width: Option<u32>,
 	pub input_height: Option<u32>,
 	pub input_pixel_format: Option<String>,
+	pub camera_exposure: Option<i32>,
 	pub input_repeat: bool,
+	/// 録った動きの、使う所（秒）。
+	pub input_range: (f64, Option<f64>),
 	pub input_ffmpeg_path: Option<String>,
 	pub input_denoise_mode: String,
 	pub input_denoise_temporal_iir_hz: f64,
 	pub input_resize: Option<CoreUnmotionResizeConfig>,
-	pub media_pipe_running_mode: String,
-	pub media_pipe_holistic_enabled: bool,
-	pub media_pipe_delegate: Option<String>,
+	/// 1 なら、顔と両手を順番に認識する。それ以外は同時に認識する。
 	pub media_pipe_num_threads: Option<u32>,
-	pub media_pipe_holistic_flow_limiter_enabled: bool,
-	pub media_pipe_holistic_flow_limiter_max_in_flight: u32,
-	pub media_pipe_holistic_flow_limiter_max_in_queue: u32,
+	pub media_pipe_inference_fps: Option<u32>,
+	pub media_pipe_reuse_still_hands: bool,
 	pub post_process_component: String,
 	pub media_pipe_post_process: CoreMediaPipePostProcessSettings,
 }
@@ -189,6 +196,7 @@ pub(crate) struct CoreMediaPipePostProcessSettings {
 	pub mirror_mode: String,
 	pub post_process_rules: CoreUnmotionPostProcessRulesConfig,
 	pub face_pose_model: Option<CoreFacePoseModelConfig>,
+	pub face_fit: FaceFit,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,20 +213,17 @@ pub(crate) struct CoreUnmotionPostProcessRulesConfig {
 	pub limit_rotation_jumps: bool,
 	pub head_source_switch_blend: bool,
 	pub lost_signal_behavior: String,
-	pub lost_signal_rest_pose_blend: f32,
 	pub lost_signal_hold_seconds: f32,
 	pub lost_signal_head_behavior: String,
-	pub lost_signal_head_rest_pose_blend: f32,
 	pub lost_signal_head_hold_seconds: f32,
 	pub lost_signal_hands_behavior: String,
-	pub lost_signal_hands_rest_pose_blend: f32,
 	pub lost_signal_hands_hold_seconds: f32,
 	pub lost_signal_arms_behavior: String,
-	pub lost_signal_arms_rest_pose_blend: f32,
 	pub lost_signal_arms_hold_seconds: f32,
 	pub lost_signal_recovery_seconds: f32,
+	pub lean_scale: f32,
+	pub signs: bool,
 	pub head_from_pose: bool,
-	pub head_from_face_matrix: bool,
 	pub head_reconcile: bool,
 	pub neutral_eye_fallback: bool,
 	pub hand_camera_target: bool,
@@ -247,6 +252,7 @@ impl Default for CoreMediaPipePostProcessSettings {
 			mirror_mode: "normal".to_string(),
 			post_process_rules: CoreUnmotionPostProcessRulesConfig::default(),
 			face_pose_model: None,
+			face_fit: FaceFit::default(),
 		}
 	}
 }
@@ -260,20 +266,17 @@ impl Default for CoreUnmotionPostProcessRulesConfig {
 			limit_rotation_jumps: true,
 			head_source_switch_blend: true,
 			lost_signal_behavior: "rest-pose".to_string(),
-			lost_signal_rest_pose_blend: 0.3,
 			lost_signal_hold_seconds: 8.2,
 			lost_signal_head_behavior: "hold".to_string(),
-			lost_signal_head_rest_pose_blend: 0.3,
 			lost_signal_head_hold_seconds: 8.2,
 			lost_signal_hands_behavior: "rest-pose".to_string(),
-			lost_signal_hands_rest_pose_blend: 0.3,
 			lost_signal_hands_hold_seconds: 8.2,
 			lost_signal_arms_behavior: "rest-pose".to_string(),
-			lost_signal_arms_rest_pose_blend: 0.3,
 			lost_signal_arms_hold_seconds: 8.2,
 			lost_signal_recovery_seconds: 0.25,
+			lean_scale: 1.0,
+			signs: true,
 			head_from_pose: true,
-			head_from_face_matrix: true,
 			head_reconcile: true,
 			neutral_eye_fallback: true,
 			hand_camera_target: true,
@@ -302,6 +305,23 @@ enum CoreRuntimeControl {
 	},
 	CaptureUnmotionFrame {
 		response_tx: Sender<anyhow::Result<UNMotionFrame>>,
+	},
+	ReadFigure {
+		response_tx: Sender<Option<Figure>>,
+	},
+	BeginRecording {
+		path: PathBuf,
+		/// 送る動きと同じにして録る。
+		as_sent: bool,
+		response_tx: Sender<anyhow::Result<()>>,
+	},
+	/// 録っていなければ `None`。
+	EndRecording {
+		response_tx: Sender<anyhow::Result<Option<PathBuf>>>,
+	},
+	/// 前に聞いてから集まった、合わせる前の表情の値。
+	ReadFaceScores {
+		response_tx: Sender<Vec<FaceSample>>,
 	},
 	BeginAnalysisCapture {
 		output_dir: PathBuf,
@@ -463,6 +483,47 @@ impl CoreRuntimeHandle {
 			.context("UNMotionFrame capture timed out")?
 	}
 
+	/// 画面に描くための、最新の姿。まだ動きが来ていなければ `None`。
+	pub(crate) fn read_figure(&self) -> anyhow::Result<Option<Figure>> {
+		let (response_tx, response_rx) = mpsc::channel();
+		self.control_tx
+			.send(CoreRuntimeControl::ReadFigure { response_tx })
+			.map_err(|_| anyhow!("core runtime is stopped"))?;
+		response_rx.recv_timeout(Duration::from_secs(1)).context("figure read timed out")
+	}
+
+	pub(crate) fn begin_recording(&self, path: PathBuf, as_sent: bool) -> anyhow::Result<()> {
+		let (response_tx, response_rx) = mpsc::channel();
+		self.control_tx
+			.send(CoreRuntimeControl::BeginRecording {
+				path,
+				as_sent,
+				response_tx,
+			})
+			.map_err(|_| anyhow!("core runtime is stopped"))?;
+		response_rx
+			.recv_timeout(Duration::from_secs(3))
+			.context("the recording did not begin in time")?
+	}
+
+	pub(crate) fn end_recording(&self) -> anyhow::Result<Option<PathBuf>> {
+		let (response_tx, response_rx) = mpsc::channel();
+		self.control_tx
+			.send(CoreRuntimeControl::EndRecording { response_tx })
+			.map_err(|_| anyhow!("core runtime is stopped"))?;
+		response_rx
+			.recv_timeout(Duration::from_secs(10))
+			.context("the recording was not finished in time")?
+	}
+
+	pub(crate) fn read_face_scores(&self) -> anyhow::Result<Vec<FaceSample>> {
+		let (response_tx, response_rx) = mpsc::channel();
+		self.control_tx
+			.send(CoreRuntimeControl::ReadFaceScores { response_tx })
+			.map_err(|_| anyhow!("core runtime is stopped"))?;
+		response_rx.recv_timeout(Duration::from_secs(1)).context("face scores timed out")
+	}
+
 	pub(crate) fn capture_analysis_extras(&self, output_dir: PathBuf, duration: Duration) -> anyhow::Result<Vec<serde_json::Value>> {
 		fs::create_dir_all(&output_dir).with_context(|| format!("create analysis output dir {}", output_dir.display()))?;
 		let max_samples = analysis_extras_max_samples(duration);
@@ -529,7 +590,8 @@ pub(crate) fn core_runtime_config_from_document(document: &CoreProfileDocument) 
 	let runtime = profile.runtime_selection.as_ref();
 	let frame_streams = core_frame_stream_configs(profile, &document.profile_sources);
 	let fps = runtime.and_then(|r| r.fps).unwrap_or(FOLLOW_INPUT_OUTPUT_FPS_CAP).clamp(1, MAX_FPS);
-	let vmc_output = if runtime.and_then(|r| r.vmc_enabled).unwrap_or(false) {
+	let microphone_only = runtime.and_then(|r| r.engine.as_deref()) == Some("microphone");
+	let vmc_output = if !microphone_only && runtime.and_then(|r| r.vmc_enabled).unwrap_or(false) {
 		let target = runtime.and_then(|r| r.vmc_target_addr.as_deref()).unwrap_or(DEFAULT_VMC_TARGET);
 		let target_addr: SocketAddr = target
 			.parse()
@@ -575,9 +637,25 @@ pub(crate) fn core_runtime_config_from_document(document: &CoreProfileDocument) 
 	} else {
 		None
 	};
-	let vrc_osc_output = parse_vrc_osc_output_config(runtime)?;
-	let zenoh_output = parse_zenoh_output_config(runtime, &profile.id);
+	let vrc_osc_output = if microphone_only {
+		None
+	} else {
+		parse_vrc_osc_output_config(runtime)?
+	};
+	let mut zenoh_output = parse_zenoh_output_config(runtime, &profile.id);
+	if microphone_only {
+		let publisher = zenoh_output.as_mut().context("Microphone Lip Sync requires UNMF/Z Publisher")?;
+		anyhow::ensure!(publisher.modifier.face_enabled, "Microphone Lip Sync requires Face output");
+		anyhow::ensure!(
+			frame_streams.len() == 1,
+			"Microphone Lip Sync requires exactly one source per profile"
+		);
+		// Selecting the dedicated engine is the opt-in. Preserve the companion
+		// checkbox for when the user switches back to a camera/UDP engine.
+		publisher.microphone.enabled = false;
+	}
 	Ok(CoreRuntimeConfig {
+		modifier: modifier_config_from_runtime(runtime),
 		active_profile_id: profile.id.clone(),
 		fps,
 		vmc_output,
@@ -631,20 +709,22 @@ fn parse_zenoh_output_config(runtime: Option<&ProfileRuntimeSettings>, profile_i
 	let producer = runtime
 		.and_then(|r| r.zenoh_producer.clone())
 		.or_else(|| Some("un-motion-core".to_string()));
-	let listen_endpoint = runtime
-		.filter(|settings| settings.zenoh_lan_enabled.unwrap_or(false))
-		.map(|settings| {
-			format!(
-				"tcp/0.0.0.0:{}",
-				settings.zenoh_lan_port.filter(|port| *port > 0).unwrap_or(DEFAULT_UNMFZ_TCP_PORT)
-			)
-		});
+	// Retain the old port in the document, never bind plaintext TCP or enable LAN implicitly.
+	let listen_endpoint = None;
+	let lan = runtime.and_then(|r| r.zenoh_lan_enabled).unwrap_or(false).then(load_lan_output);
 	let modifier = modifier_config_from_runtime(runtime);
 	Some(CoreZenohOutputConfig {
+		microphone: un_motion_runtime::MicrophoneConfig {
+			enabled: runtime.and_then(|s| s.microphone_enabled).unwrap_or(false),
+			device: runtime.and_then(|s| s.microphone_device.clone()),
+			gain: runtime.and_then(|s| s.microphone_gain).unwrap_or(1.),
+		},
 		base_key_expr,
 		topic_mode,
 		stream_id,
 		producer,
+		v1: runtime.and_then(|s| s.zenoh_v1_enabled).unwrap_or(false),
+		lan,
 		listen_endpoint,
 		modifier,
 	})
@@ -811,7 +891,9 @@ fn core_frame_stream_config(
 				.to_string(),
 		});
 	let runtime_engine = normalize_mediapipe_engine_id(runtime.and_then(|r| r.engine.as_deref()).unwrap_or("mediapipe-native")).to_string();
-	let input_repeat = pipeline.and_then(|p| p.input_repeat).unwrap_or(input_component == "file-image");
+	let input_repeat = pipeline
+		.and_then(|p| p.input_repeat)
+		.unwrap_or(matches!(input_component.as_str(), "file-image" | "file-motion"));
 	let input_fps = effective_input_fps(&input_component, runtime, pipeline);
 
 	// MediaPipe webcam device は MediaPipe Native のときのみ意味を持つ。
@@ -835,28 +917,24 @@ fn core_frame_stream_config(
 		input_width,
 		input_height,
 		input_pixel_format: pipeline.and_then(|p| p.input_pixel_format.clone()),
+		camera_exposure: runtime.and_then(|r| r.camera_exposure),
 		// static image input は、live output の再現可能な pose source として使う。
 		// Zenoh Pub/Sub は retained ではないため、peer discovery 中の one-shot publish は
 		// 既に起動している subscriber からも取り逃がされることがある。
 		input_repeat,
+		input_range: (
+			pipeline.and_then(|p| p.input_start_seconds).unwrap_or(0.),
+			pipeline.and_then(|p| p.input_end_seconds),
+		),
 		input_ffmpeg_path: pipeline
 			.and_then(|p| p.input_ffmpeg_path.clone())
 			.or_else(load_settings_ffmpeg_path),
 		input_denoise_mode: normalize_input_denoise_mode(pipeline.and_then(|p| p.input_denoise_mode.as_deref())).to_string(),
 		input_denoise_temporal_iir_hz: effective_input_denoise_temporal_iir_hz(pipeline),
 		input_resize,
-		media_pipe_running_mode: normalize_media_pipe_running_mode(
-			runtime.and_then(|r| r.media_pipe_running_mode.as_deref()).unwrap_or("live-stream"),
-		),
-		media_pipe_holistic_enabled: runtime.and_then(|r| r.media_pipe_holistic_enabled).unwrap_or(true),
-		media_pipe_delegate: runtime.and_then(|r| r.media_pipe_delegate.clone()),
-		media_pipe_num_threads: runtime.and_then(|r| r.media_pipe_num_threads).map(|value| value.max(1)),
-		media_pipe_holistic_flow_limiter_enabled: runtime.and_then(|r| r.media_pipe_holistic_flow_limiter_enabled).unwrap_or(true),
-		media_pipe_holistic_flow_limiter_max_in_flight: runtime
-			.and_then(|r| r.media_pipe_holistic_flow_limiter_max_in_flight)
-			.unwrap_or(1)
-			.max(1),
-		media_pipe_holistic_flow_limiter_max_in_queue: runtime.and_then(|r| r.media_pipe_holistic_flow_limiter_max_in_queue).unwrap_or(1),
+		media_pipe_num_threads: runtime.and_then(|r| r.media_pipe_num_threads),
+		media_pipe_inference_fps: runtime.and_then(|r| r.media_pipe_inference_fps),
+		media_pipe_reuse_still_hands: runtime.and_then(|r| r.media_pipe_reuse_still_hands).unwrap_or(true),
 		post_process_component: pipeline
 			.and_then(|p| p.post_process.as_deref())
 			.unwrap_or("media-pipe-default")
@@ -919,10 +997,33 @@ fn effective_input_fps(
 #[path = "advanced_ui_tests.rs"]
 mod advanced_ui_tests;
 
+fn load_settings() -> Option<toml::Value> {
+	fs::read_to_string(user_config_dir().join("settings.toml")).ok()?.parse().ok()
+}
+
+/// 別の PC の待ち方。合言葉は、アプリ全体で1つ。
+pub(crate) fn load_lan_output() -> LanOutput {
+	let settings = load_settings();
+	lan_output(settings.as_ref())
+}
+
+fn lan_output(settings: Option<&toml::Value>) -> LanOutput {
+	let text = |key: &str| settings.and_then(|s| s.get(key)?.as_str());
+	LanOutput {
+		code: text("lanCode").and_then(LanCode::parse),
+		name: env::var("COMPUTERNAME")
+			.or_else(|_| fs::read_to_string("/etc/hostname"))
+			.map(|name| name.trim().to_owned())
+			.unwrap_or_default(),
+		// 口を選びたい時と、LAN へ出さずに確かめる時に書く。
+		ip: text("lanListenAddress")
+			.and_then(|ip| ip.parse().ok())
+			.unwrap_or(Ipv4Addr::UNSPECIFIED.into()),
+	}
+}
+
 fn load_settings_ffmpeg_path() -> Option<String> {
-	let path = user_config_dir().join("settings.toml");
-	let raw = fs::read_to_string(path).ok()?;
-	let doc = raw.parse::<toml::Value>().ok()?;
+	let doc = load_settings()?;
 	doc.get("externalToolsFfmpegPath")
 		.and_then(toml::Value::as_str)
 		.map(str::trim)
@@ -937,6 +1038,11 @@ fn load_settings_ffmpeg_path() -> Option<String> {
 				.filter(|value| !value.is_empty())
 				.map(ToString::to_string)
 		})
+}
+
+/// 録った動きの置き場所。
+pub(crate) fn recordings_dir() -> PathBuf {
+	user_config_dir().join("recordings")
 }
 
 fn user_config_dir() -> PathBuf {
@@ -1043,9 +1149,10 @@ fn run_core_runtime(
 
 		let now = Instant::now();
 		let mut sent = false;
-		if cadence.mark_due(now)
+		if cadence.is_due(now)
 			&& let Some(frame) = select_latest_unsent_frame(&workers.frame_streams, &mut last_output_sequences)
 		{
+			cadence.mark_sent(now);
 			frame_count = frame_count.saturating_add(1);
 			if let Some(vmc_output) = &workers.vmc_output
 				&& vmc_output.send(frame.clone()).is_err()
@@ -1172,12 +1279,56 @@ fn drain_control_messages(
 					.as_ref()
 					.map(|frame| {
 						let mut frame = (**frame).clone();
-						let mut pipeline = ModifierPipeline::from_config(capture_unmotion_frame_modifier(config));
+						let mut pipeline = ModifierPipeline::from_config(&config.modifier);
 						pipeline.apply(&mut frame);
 						frame
 					})
 					.context("no UNMotionFrame has been produced yet");
 				let _ = response_tx.send(response);
+			}
+			Ok(CoreRuntimeControl::ReadFigure { response_tx }) => {
+				// 描画のための読み取りなので、受信があった扱いにはしない。
+				let latest = workers
+					.frame_streams
+					.iter()
+					.filter_map(|handle| Some((handle, handle.slot.load()?)))
+					.max_by_key(|(_, latest)| latest.state.last_packet_at_ns);
+				let figure = latest.map(|(handle, latest)| {
+					let points = handle.telemetry.as_ref().filter(|t| t.from_camera()).and_then(|t| t.figure.read());
+					Figure {
+						voice: workers.zenoh_output.as_ref().and_then(|output| output.voice()),
+						..Figure::build(&latest.frame, points.as_ref())
+					}
+				});
+				let _ = response_tx.send(figure);
+			}
+			Ok(CoreRuntimeControl::BeginRecording {
+				path,
+				as_sent,
+				response_tx,
+			}) => {
+				let shape = as_sent.then(|| un_motion_runtime::as_sent(&config.modifier, workers.zenoh_output.as_ref()));
+				let tap = workers.frame_streams.iter().find_map(|handle| handle.telemetry.as_ref());
+				let begun = tap
+					.context("this input has no motion to record")
+					.and_then(|t| t.record.begin(&path, shape));
+				let _ = response_tx.send(begun);
+			}
+			Ok(CoreRuntimeControl::EndRecording { response_tx }) => {
+				let taps: Vec<_> = workers
+					.frame_streams
+					.iter()
+					.filter_map(|handle| handle.telemetry.as_ref().map(|t| t.record.clone()))
+					.collect();
+				// 残りを書き終えるまで、動きを待たせない。
+				thread::spawn(move || {
+					let ended = taps.iter().map(|tap| tap.end()).find(|ended| !matches!(ended, Ok(None)));
+					let _ = response_tx.send(ended.unwrap_or(Ok(None)));
+				});
+			}
+			Ok(CoreRuntimeControl::ReadFaceScores { response_tx }) => {
+				let telemetry = workers.frame_streams.iter().filter_map(|handle| handle.telemetry.as_ref());
+				let _ = response_tx.send(telemetry.flat_map(|t| t.face.read()).collect());
 			}
 			Ok(CoreRuntimeControl::BeginAnalysisCapture {
 				output_dir,
@@ -1207,17 +1358,6 @@ fn drain_control_messages(
 	}
 	result
 }
-
-fn capture_unmotion_frame_modifier(config: &CoreRuntimeConfig) -> &ModifierConfig {
-	config
-		.zenoh_output
-		.as_ref()
-		.map(|output| &output.modifier)
-		.or_else(|| config.vmc_output.as_ref().map(|output| &output.modifier))
-		.unwrap_or(&DEFAULT_MODIFIER_CONFIG)
-}
-
-static DEFAULT_MODIFIER_CONFIG: std::sync::LazyLock<ModifierConfig> = std::sync::LazyLock::new(ModifierConfig::default);
 
 struct PendingNeutralCalibration {
 	target_samples: usize,
@@ -1830,6 +1970,11 @@ fn drain_zenoh_output_messages(output_rx: &Receiver<ZenohOutputEvent>, health: &
 					zenoh.last_error = Some(message);
 				}
 			}
+			Ok(ZenohOutputEvent::Lan(lan)) => {
+				if let Some(zenoh) = output_telemetry.zenoh.as_mut() {
+					(zenoh.lan_address, zenoh.lan_error) = (lan.address, lan.error);
+				}
+			}
 			Ok(ZenohOutputEvent::Stopped { .. }) => {}
 			Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
 		}
@@ -1891,7 +2036,7 @@ struct CoreRuntimeWorkers {
 impl CoreRuntimeWorkers {
 	/// 起動済み output worker から `OutputTelemetry` の初期値を組み立てる。
 	/// 起動成功した stage のみ `Some(...)` で表現し、未設定の stage は `None` のまま。
-	/// 「送信先 / トピックが何か」を Supervisor から目視するために使う。
+	/// 「送信先 / トピックが何か」をアプリの窓から目視するために使う。
 	fn initial_output_telemetry(&self) -> OutputTelemetry {
 		let mut telemetry = OutputTelemetry {
 			zenoh: self.zenoh_output.as_ref().map(|handle| ZenohOutputTelemetry {
@@ -1933,6 +2078,17 @@ impl CoreRuntimeWorkers {
 		let mut frame_streams = Vec::new();
 		let mut frame_stream_errors = Vec::new();
 		for stream in &config.frame_streams {
+			if stream.runtime_engine == "microphone" {
+				let mut mic = config
+					.zenoh_output
+					.as_ref()
+					.context("missing microphone publisher")?
+					.microphone
+					.clone();
+				mic.enabled = true;
+				frame_streams.push(un_motion_runtime::spawn_microphone_stream_worker(stream.stream_id.clone(), mic)?);
+				continue;
+			}
 			match open_motion_frame_source(stream) {
 				Ok(Some(source)) => {
 					frame_streams.push(spawn_latest_motion_frame_stream_worker(
@@ -1988,12 +2144,15 @@ impl CoreRuntimeWorkers {
 				let mut zenoh_config = ZenohOutputConfig::new(zenoh.base_key_expr.clone())
 					.with_topic_mode(zenoh.topic_mode.to_zenoh_mode())
 					.with_modifier(zenoh.modifier.clone());
+				zenoh_config.microphone = zenoh.microphone.clone();
+				zenoh_config.v1 = zenoh.v1;
 				if let Some(stream_id) = &zenoh.stream_id {
 					zenoh_config = zenoh_config.with_stream_id(stream_id.clone());
 				}
 				if let Some(producer) = &zenoh.producer {
 					zenoh_config = zenoh_config.with_producer(producer.clone());
 				}
+				zenoh_config.lan = zenoh.lan.clone();
 				if let Some(endpoint) = &zenoh.listen_endpoint {
 					zenoh_config = zenoh_config.with_listen_endpoint(endpoint.clone());
 				}
@@ -2070,15 +2229,6 @@ fn normalize_mediapipe_engine_id(value: &str) -> &str {
 	}
 }
 
-fn normalize_media_pipe_running_mode(value: &str) -> String {
-	match value.to_ascii_lowercase().replace('_', "-").as_str() {
-		"live" | "livestream" | "live-stream" => "live-stream".to_string(),
-		"image" => "image".to_string(),
-		"video" => "video".to_string(),
-		_ => "live-stream".to_string(),
-	}
-}
-
 fn parse_resolution(value: &str) -> Option<(u32, u32)> {
 	let (width, height) = value.split_once('x')?;
 	Some((width.parse().ok()?, height.parse().ok()?))
@@ -2097,6 +2247,11 @@ fn core_media_pipe_post_process_settings(runtime: Option<&ProfileRuntimeSettings
 			neutral_nose_drop_eye_mouth: neutral,
 		})
 	});
+	config.face_fit = modifier
+		.and_then(|modifier| modifier.face_range.as_ref())
+		.filter(|range| range.enabled.unwrap_or(false))
+		.map(|range| FaceFit::new(range.channels.iter().map(|(name, range)| (name.as_str(), *range))))
+		.unwrap_or_default();
 	// Modifier (`modifier_config_from_runtime`) を single-source-of-truth にするため、
 	// Engine 側 (MediaPipe Native の
 	// post-process) に渡す `*_enabled` は all-on で固定する。Profile の
@@ -2181,17 +2336,11 @@ fn core_unmotion_post_process_rules_config(rules: Option<&ProfileMediaPipeAdvanc
 	if let Some(value) = rules.lost_signal_behavior.clone() {
 		config.lost_signal_behavior = value;
 	}
-	if let Some(value) = rules.lost_signal_rest_pose_blend {
-		config.lost_signal_rest_pose_blend = value.clamp(0.0, 1.0);
-	}
 	if let Some(value) = rules.lost_signal_hold_seconds {
 		config.lost_signal_hold_seconds = value.clamp(0.0, 30.0);
 	}
 	if let Some(value) = rules.lost_signal_head_behavior.clone() {
 		config.lost_signal_head_behavior = value;
-	}
-	if let Some(value) = rules.lost_signal_head_rest_pose_blend {
-		config.lost_signal_head_rest_pose_blend = value.clamp(0.0, 1.0);
 	}
 	if let Some(value) = rules.lost_signal_head_hold_seconds {
 		config.lost_signal_head_hold_seconds = value.clamp(0.0, 30.0);
@@ -2199,29 +2348,26 @@ fn core_unmotion_post_process_rules_config(rules: Option<&ProfileMediaPipeAdvanc
 	if let Some(value) = rules.lost_signal_hands_behavior.clone() {
 		config.lost_signal_hands_behavior = value;
 	}
-	if let Some(value) = rules.lost_signal_hands_rest_pose_blend {
-		config.lost_signal_hands_rest_pose_blend = value.clamp(0.0, 1.0);
-	}
 	if let Some(value) = rules.lost_signal_hands_hold_seconds {
 		config.lost_signal_hands_hold_seconds = value.clamp(0.0, 30.0);
 	}
 	if let Some(value) = rules.lost_signal_arms_behavior.clone() {
 		config.lost_signal_arms_behavior = value;
 	}
-	if let Some(value) = rules.lost_signal_arms_rest_pose_blend {
-		config.lost_signal_arms_rest_pose_blend = value.clamp(0.0, 1.0);
-	}
 	if let Some(value) = rules.lost_signal_arms_hold_seconds {
 		config.lost_signal_arms_hold_seconds = value.clamp(0.0, 30.0);
+	}
+	if let Some(value) = rules.lean_scale {
+		config.lean_scale = value.clamp(0.0, 2.0);
+	}
+	if let Some(value) = rules.signs {
+		config.signs = value;
 	}
 	if let Some(value) = rules.lost_signal_recovery_seconds {
 		config.lost_signal_recovery_seconds = value.clamp(0.0, 5.0);
 	}
 	if let Some(value) = rules.head_from_pose {
 		config.head_from_pose = value;
-	}
-	if let Some(value) = rules.head_from_face_matrix {
-		config.head_from_face_matrix = value;
 	}
 	if let Some(value) = rules.head_reconcile {
 		config.head_reconcile = value;
@@ -2268,6 +2414,11 @@ fn now_unix_ns() -> u64 {
 }
 
 #[cfg(test)]
+pub(crate) fn camera_probe_config() -> CoreMotionFrameStreamConfig {
+	core_frame_stream_config("camera-probe".into(), StreamId::new("unmotion:camera-probe"), None, None)
+}
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use un_motion_frame::{ExpressionSample, FaceMotion, SampleState, TrackingState, UNMotionFrame};
@@ -2285,15 +2436,237 @@ mod tests {
 	}
 
 	#[test]
-	fn zenoh_output_uses_fixed_ipv4_listener_when_lan_listen_is_enabled() {
-		let settings = ProfileRuntimeSettings {
+	fn microphone_profile_prevents_duplicate_capture_and_unrelated_outputs() {
+		let mut doc = microphone_profiles("127.0.0.1:0".into());
+		let config = core_runtime_config_from_document(&doc).unwrap();
+		assert_eq!(config.frame_streams.len(), 1);
+		assert_eq!(config.frame_streams[0].runtime_engine, "microphone");
+		assert!(config.vmc_output.is_none() && config.vrc_osc_output.is_none());
+		let z = config.zenoh_output.unwrap();
+		assert!(!z.microphone.enabled);
+		assert_eq!(z.stream_id.as_deref(), Some("solo"));
+		doc.profiles[0].runtime_selection.as_mut().unwrap().zenoh_enabled = Some(false);
+		assert!(core_runtime_config_from_document(&doc).is_err());
+		doc.selected_profile_id = "paired".into();
+		let other = core_runtime_config_from_document(&doc).unwrap();
+		assert_eq!(other.frame_streams[0].runtime_engine, "ifacialmocap");
+		assert!(other.zenoh_output.unwrap().microphone.enabled);
+	}
+
+	fn microphone_profiles(addr: String) -> CoreProfileDocument {
+		let profiles = [("solo", "microphone"), ("paired", "ifacialmocap")]
+			.into_iter()
+			.map(|(id, engine)| {
+				let mut p = profile(Some(ProfileRuntimeSettings {
+					engine: Some(engine.into()),
+					zenoh_enabled: Some(true),
+					microphone_enabled: Some(id != "solo"),
+					zenoh_key_expr: Some(format!("un-tests/{id}")),
+					vmc_enabled: Some(id == "solo"),
+					vrc_osc_enabled: Some(id == "solo"),
+					ifacialmocap_receive_listen_addr: Some(addr.clone()),
+					..Default::default()
+				}));
+				p.id = id.into();
+				p.name = id.into();
+				p.default_source_enabled = true;
+				p
+			})
+			.collect();
+		CoreProfileDocument {
+			selected_profile_id: "solo".into(),
+			profiles,
+			..Default::default()
+		}
+	}
+
+	#[test]
+	#[ignore = "opens the system default microphone, only on explicit request"]
+	fn microphone_real_profiles() {
+		use un_motion_frame_zenoh::{Subscriber, TopicMode, ZenohSessionConfig, ZenohSubscriberBackend, ZenohTopicStrategy};
+		let target = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+		let doc = microphone_profiles(target.to_string());
+		let root = std::env::temp_dir().join(format!(
+			"unm-mic-test-{}-{}",
+			std::process::id(),
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		std::fs::create_dir(&root).unwrap();
+		let store = crate::CoreProfileDocumentStore::from_root(&root);
+		store.save(doc).unwrap();
+		let mut doc = store.load().unwrap();
+		assert_eq!(doc.selected_profile_id, "solo");
+		assert_eq!(
+			core_runtime_config_from_document(&doc).unwrap().frame_streams[0].runtime_engine,
+			"microphone"
+		);
+		assert_eq!(doc.profiles.len(), 2);
+		std::fs::remove_dir_all(&root).unwrap();
+		let send = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+		let start = |doc: &CoreProfileDocument| {
+			let mut cfg = core_runtime_config_from_document(doc).unwrap();
+			let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+			let endpoint = format!("tcp/{addr}");
+			let z = cfg.zenoh_output.as_mut().unwrap();
+			z.listen_endpoint = Some(endpoint.clone());
+			let strategy = ZenohTopicStrategy::new(&z.base_key_expr, TopicMode::Frame);
+			let host = CoreRuntimeHost::spawn(cfg, Arc::new(|_| {})).unwrap();
+			let mut backend = ZenohSubscriberBackend::open(
+				&ZenohSessionConfig::default()
+					.with_listen_endpoint("tcp/127.0.0.1:0")
+					.with_connect_endpoint(endpoint)
+					.with_multicast_scouting(false),
+			)
+			.unwrap();
+			let sub = Subscriber::declare(&mut backend, strategy).unwrap();
+			(host, backend, sub)
+		};
+		let (solo, _a, sub) = start(&doc);
+		doc.selected_profile_id = "paired".into();
+		let (paired, _b, both) = start(&doc);
+		let drain = |sub: &Subscriber, id: &str| {
+			let mut n = 0;
+			while let Some(f) = sub.try_recv_frame().unwrap() {
+				assert_eq!(f.header.stream_id.as_deref(), Some(id));
+				if id == "paired" {
+					assert!(f.face.unwrap().expressions.iter().any(|e| e.name.eq_ignore_ascii_case("jawOpen")));
+				} else {
+					assert!(f.face.is_none());
+				}
+				if f.mouth.is_some() {
+					n += 1;
+				}
+			}
+			n
+		};
+		for phase in 0..3 {
+			let mut counts = [0, 0];
+			for i in 0..65 {
+				if phase != 1 {
+					send.send_to(b"head#0,0,0|leftEye#0,0,0|rightEye#0,0,0|jawOpen#0.35|confidence#1", target)
+						.unwrap();
+				}
+				std::thread::sleep(Duration::from_millis(20));
+				let sample = [drain(&sub, "solo"), drain(&both, "paired")];
+				if i >= 15 {
+					for j in 0..2 {
+						counts[j] += sample[j];
+					}
+				}
+			}
+			println!("phase={phase} frames={counts:?}");
+			assert!(counts[0] > 20);
+			if phase == 1 {
+				assert_eq!(counts[1], 0);
+			} else {
+				assert!(counts[1] > 15);
+			}
+		}
+		paired.join().unwrap();
+		let vmc = doc
+			.profiles
+			.iter_mut()
+			.find(|p| p.id == "paired")
+			.unwrap()
+			.runtime_selection
+			.as_mut()
+			.unwrap();
+		vmc.engine = Some("vmc".into());
+		vmc.vmc_receive_listen_addr = Some(target.to_string());
+		let (vmc_host, _d, vmc_sub) = start(&doc);
+		let mut frames = 0;
+		for i in 0..65 {
+			// OSC /VMC/Ext/Blend/Val jawOpen 0.35, followed by Apply.
+			send.send_to(b"/VMC/Ext/Blend/Val\0\0,sf\0jawOpen\0\x3e\xb3\x33\x33", target)
+				.unwrap();
+			send.send_to(b"/VMC/Ext/Blend/Apply\0\0\0\0,\0\0\0", target).unwrap();
+			std::thread::sleep(Duration::from_millis(20));
+			let n = drain(&vmc_sub, "paired");
+			if i >= 15 {
+				frames += n;
+			}
+		}
+		println!("vmc frames={frames}");
+		assert!(frames > 15);
+		vmc_host.join().unwrap();
+		assert!(drain(&sub, "solo") >= 1);
+		std::thread::sleep(Duration::from_millis(350));
+		assert!(drain(&sub, "solo") >= 5);
+		solo.join().unwrap();
+		doc.selected_profile_id = "solo".into();
+		let (again, _c, sub) = start(&doc);
+		std::thread::sleep(Duration::from_millis(600));
+		assert!(drain(&sub, "solo") >= 5);
+		again.join().unwrap();
+	}
+
+	#[test]
+	fn microphone_requires_explicit_opt_in_and_zenoh() {
+		let mut settings = ProfileRuntimeSettings {
+			zenoh_enabled: Some(true),
+			..Default::default()
+		};
+		assert!(!parse_zenoh_output_config(Some(&settings), "test").unwrap().microphone.enabled);
+		settings.microphone_enabled = Some(true);
+		settings.microphone_device = Some("device".into());
+		settings.microphone_gain = Some(1.5);
+		let mic = parse_zenoh_output_config(Some(&settings), "test").unwrap().microphone;
+		assert!(mic.enabled);
+		assert_eq!(mic.device.as_deref(), Some("device"));
+		assert_eq!(mic.gain, 1.5);
+		settings.zenoh_enabled = Some(false);
+		assert!(parse_zenoh_output_config(Some(&settings), "test").is_none());
+	}
+
+	#[test]
+	fn legacy_tcp_does_not_disable_local_output_or_enable_lan() {
+		let mut settings = ProfileRuntimeSettings {
 			zenoh_enabled: Some(true),
 			zenoh_lan_enabled: Some(true),
-			zenoh_lan_port: Some(45678),
 			..Default::default()
 		};
 		let config = parse_zenoh_output_config(Some(&settings), "default").expect("Zenoh output");
-		assert_eq!(config.listen_endpoint.as_deref(), Some("tcp/0.0.0.0:45678"));
+		assert!(config.lan.is_some() && config.listen_endpoint.is_none());
+		settings.zenoh_lan_enabled = None;
+		settings.zenoh_plain_tcp_port = Some(45678);
+		let config = parse_zenoh_output_config(Some(&settings), "default").expect("Zenoh output");
+		assert_eq!((config.lan, config.listen_endpoint), (None, None));
+		settings.zenoh_lan_enabled = Some(true);
+		settings.zenoh_key_expr = Some("custom/face".into());
+		let paired = parse_zenoh_output_config(Some(&settings), "default").unwrap();
+		assert!(paired.lan.is_some() && paired.listen_endpoint.is_none());
+		assert_eq!(paired.base_key_expr, "custom/face");
+		assert_eq!(settings.zenoh_plain_tcp_port, Some(45678));
+	}
+
+	#[test]
+	fn the_code_is_shared_by_the_whole_app_and_never_printed() {
+		use un_motion_profile_schema::lan_code;
+		let settings = "lanCode = 'abcd efgh jkmn'\nlanListenAddress = '127.0.0.1'"
+			.parse::<toml::Value>()
+			.unwrap();
+		let lan = lan_output(Some(&settings));
+		assert_eq!(lan.code.as_ref().unwrap().reveal(), "ABCD-EFGH-JKMN");
+		assert!(lan.ip.is_loopback() && !format!("{lan:?}").contains("ABCD"));
+		assert!(lan_output(None).code.is_none() && lan_output(None).ip.is_unspecified());
+		// 窓が作る物と読む物は、つなぐ部品と同じ。
+		let made = lan_code::generate().unwrap();
+		assert_eq!(LanCode::parse(&made).unwrap().reveal(), made);
+		assert_ne!(made, lan_code::generate().unwrap());
+		for text in [
+			"ab0d-ef1h jkmn",
+			"ABOD EFLH-JKMN",
+			"",
+			"AB0D-EF1H-JKM",
+			"AB0D-EF1H-JKMNP",
+			"AB0D-EF1H-JKMU",
+			"あいうえおかきくけこさし",
+		] {
+			assert_eq!(lan_code::parse(text), LanCode::parse(text).map(|c| c.reveal()), "{text}");
+		}
 	}
 
 	#[test]
@@ -2472,13 +2845,9 @@ mod tests {
 			engine: Some("mediapipe-native".to_string()),
 			device: Some("dshow0:Camera".to_string()),
 			resolution: Some("800x600".to_string()),
-			media_pipe_running_mode: Some("video".to_string()),
-			media_pipe_holistic_enabled: Some(false),
-			media_pipe_delegate: Some("cpu".to_string()),
 			media_pipe_num_threads: Some(2),
-			media_pipe_holistic_flow_limiter_enabled: Some(false),
-			media_pipe_holistic_flow_limiter_max_in_flight: Some(3),
-			media_pipe_holistic_flow_limiter_max_in_queue: Some(0),
+			media_pipe_inference_fps: Some(45),
+			media_pipe_reuse_still_hands: Some(false),
 			modifier: Some(ProfileModifierSettings {
 				hands_enabled: Some(true),
 				camera_diagonal_view_angle_deg: Some(65.0),
@@ -2547,13 +2916,9 @@ mod tests {
 				.map(|resize| resize.pad_color.as_str()),
 			Some("112233ff")
 		);
-		assert_eq!(config.frame_streams[0].media_pipe_running_mode, "video");
-		assert!(!config.frame_streams[0].media_pipe_holistic_enabled);
-		assert_eq!(config.frame_streams[0].media_pipe_delegate.as_deref(), Some("cpu"));
 		assert_eq!(config.frame_streams[0].media_pipe_num_threads, Some(2));
-		assert!(!config.frame_streams[0].media_pipe_holistic_flow_limiter_enabled);
-		assert_eq!(config.frame_streams[0].media_pipe_holistic_flow_limiter_max_in_flight, 3);
-		assert_eq!(config.frame_streams[0].media_pipe_holistic_flow_limiter_max_in_queue, 0);
+		assert_eq!(config.frame_streams[0].media_pipe_inference_fps, Some(45));
+		assert!(!config.frame_streams[0].media_pipe_reuse_still_hands);
 		assert_eq!(config.frame_streams[0].post_process_component, "none");
 		assert!(config.frame_streams[0].media_pipe_post_process.hands_enabled);
 		assert_eq!(config.frame_streams[0].media_pipe_post_process.camera_diagonal_view_angle_deg, 65.0);
@@ -2721,6 +3086,7 @@ mod tests {
 	#[test]
 	fn initial_runtime_snapshot_lists_configured_streams_before_signal() {
 		let config = CoreRuntimeConfig {
+			modifier: ModifierConfig::default(),
 			active_profile_id: "waidayo".to_string(),
 			fps: 90,
 			vmc_output: None,
@@ -2752,6 +3118,7 @@ mod tests {
 	#[test]
 	fn runtime_host_refreshes_latest_frame_slot_into_snapshot() {
 		let config = CoreRuntimeConfig {
+			modifier: ModifierConfig::default(),
 			active_profile_id: "unmotion-profile".to_string(),
 			fps: 90,
 			vmc_output: None,
@@ -2809,6 +3176,7 @@ mod tests {
 	#[test]
 	fn runtime_host_refreshes_frames_without_motion_events() {
 		let config = CoreRuntimeConfig {
+			modifier: ModifierConfig::default(),
 			active_profile_id: "unmotion-profile".to_string(),
 			fps: 60,
 			vmc_output: None,
@@ -3005,10 +3373,11 @@ mod tests {
 	}
 
 	/// `RuntimeSnapshot` を構築するときに `output_telemetry` が forwarding されていることを
-	/// 確認するスモークテスト。Supervisor から GUI まで届くために必須。
+	/// 確認するスモークテスト。アプリの窓から GUI まで届くために必須。
 	#[test]
 	fn runtime_snapshot_forwards_output_telemetry() {
 		let config = CoreRuntimeConfig {
+			modifier: ModifierConfig::default(),
 			active_profile_id: "p".to_string(),
 			fps: 30,
 			frame_streams: Vec::new(),
@@ -3067,6 +3436,7 @@ mod tests {
 	#[test]
 	fn runtime_snapshot_reclassifies_silent_stream_as_stale() {
 		let config = CoreRuntimeConfig {
+			modifier: ModifierConfig::default(),
 			active_profile_id: "unmotion-profile".to_string(),
 			fps: 60,
 			vmc_output: None,

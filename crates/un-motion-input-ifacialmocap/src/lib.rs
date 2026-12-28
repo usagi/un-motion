@@ -4,9 +4,9 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use un_motion_frame::{
-	BodyMotion, BoneSample, CoordinateSpace, EyeMotion, FaceMotion, GazeSample, Handedness, HumanoidBone, HumanoidPose, LengthUnit,
-	MotionHeader, MotionSignal, MotionSignalValue, MotionSourceInfo, MotionSourceKind, Quatf, SampleState, TimestampBasis, TrackingState,
-	TransformSample, UNMotionFrame, Vec3f,
+	Absence, BodyMotion, BoneSample, CoordinateSpace, EyeMotion, FaceMotion, GazeSample, Handedness, HumanoidBone, HumanoidPose,
+	LengthUnit, MotionHeader, MotionSignal, MotionSignalValue, MotionSourceInfo, MotionSourceKind, Quatf, SampleState, TimestampBasis,
+	TrackingState, TransformSample, UNMotionFrame, Vec3f,
 };
 
 pub const IFACIALMOCAP_UDP_PORT: u16 = 49983;
@@ -82,19 +82,20 @@ impl IfacialMocapFrame {
 		let blink_left = expression_output_value(&output_expressions, "EyeBlinkLeft");
 		let blink_right = expression_output_value(&output_expressions, "EyeBlinkRight");
 		let head = mirror_euler_left_right(self.head);
-		let left_eye = conditioned_eye_euler(mirror_euler_left_right(self.right_eye));
-		let right_eye = conditioned_eye_euler(mirror_euler_left_right(self.left_eye));
+		// `eyes` は目の本当の向き。目の骨には、白目にならない角度まで縮めた物を入れる。
+		let (left_gaze, right_gaze) = (mirror_euler_left_right(self.left_eye), mirror_euler_left_right(self.right_eye));
+		let (left_eye, right_eye) = (conditioned_eye_euler(left_gaze), conditioned_eye_euler(right_gaze));
 		frame.header = MotionHeader {
 			magic: MotionHeader::MAGIC,
-			version_major: 1,
-			version_minor: 1,
+			version_major: MotionHeader::VERSION_MAJOR,
+			version_minor: MotionHeader::VERSION_MINOR,
 			sequence,
 			timestamp_basis: TimestampBasis::UnixEpoch,
 			capture_timestamp_ns: self.received_timestamp_ns,
 			frame_timestamp_ns: self.received_timestamp_ns,
 			processed_timestamp_ns: now_unix_ns(),
 			coordinate_space: CoordinateSpace::UNMotion,
-			handedness: Handedness::Unknown,
+			handedness: Handedness::LeftHanded,
 			length_unit: LengthUnit::Normalized,
 			stream_id: Some(self.source_id.clone()),
 			expected_dt_ns: None,
@@ -109,12 +110,17 @@ impl IfacialMocapFrame {
 		});
 
 		let source_index = Some(0);
-		frame.eyes = Some(EyeMotion {
+		let seen = tracking_state(self.confidence) != TrackingState::Lost;
+		if !seen {
+			frame.parts.eyes.absence = Some(Absence::Unknown);
+			frame.parts.face.absence = Some(Absence::Unknown);
+		}
+		frame.eyes = seen.then(|| EyeMotion {
 			tracking_state: tracking_state(self.confidence),
 			confidence: self.confidence,
-			left_gaze: Some(gaze_from_euler(left_eye, self.confidence)),
-			right_gaze: Some(gaze_from_euler(right_eye, self.confidence)),
-			combined_gaze: Some(gaze_from_euler(average_euler(left_eye, right_eye), self.confidence)),
+			left_gaze: Some(gaze_from_euler(left_gaze, self.confidence)),
+			right_gaze: Some(gaze_from_euler(right_gaze, self.confidence)),
+			combined_gaze: Some(gaze_from_euler(average_euler(left_gaze, right_gaze), self.confidence)),
 			blink_left,
 			blink_right,
 		});
@@ -551,10 +557,15 @@ impl<'a> ExpressionLookup<'a> {
 }
 
 fn output_expression_samples(expressions: &ExpressionLookup<'_>) -> Vec<(String, f32)> {
+	// A sparse packet cannot support the calibrated multivariate mouth mapping.
+	// Missing jaw is not a closed jaw: synthesizing one would seize the mic gate.
+	let full_mouth = mouth_reference_source_names().iter().all(|name| expressions.get(name).is_some());
 	WAIDAYO_EXPRESSION_ROUTES
 		.iter()
 		.filter_map(|route| {
-			reference_expression_value(route.target, expressions)
+			(full_mouth || !is_mouth_reference_target(route.target))
+				.then(|| reference_expression_value(route.target, expressions))
+				.flatten()
 				.or_else(|| routed_expression_input_value(expressions, route.source).map(|value| route.apply(value)))
 				.map(|value| (route.target.to_string(), value))
 		})
@@ -1248,8 +1259,9 @@ fn gaze_from_euler(euler: EulerDeg, confidence: f32) -> GazeSample {
 		origin: None,
 		direction: Vec3f {
 			x: yaw.sin() * pitch.cos(),
-			y: pitch.sin(),
-			z: -yaw.cos() * pitch.cos(),
+			// 骨と同じ決まりで、x の正の回転は下を向く。
+			y: -pitch.sin(),
+			z: yaw.cos() * pitch.cos(),
 		},
 		target: None,
 		confidence,
@@ -1433,6 +1445,21 @@ mod tests {
 		);
 	}
 
+	/// 実機の記録: 本人の左を見ると `eyeLookOut_L` と `leftEye` の y が正、上を見ると x が負。
+	#[test]
+	fn a_real_gaze_points_up_and_to_the_left_of_the_subject() {
+		let packet = "eyeLookOut_L-15|eyeLookIn_R-25|eyeLookUp_L-14|head#0,0,0|rightEye#-3.62,9.10,-0.58|leftEye#-3.68,5.47,-0.35";
+		let frame = parse_ifacialmocap_frame(packet, "ifm:test", 1).unwrap().to_unmotion_frame(1);
+		let eyes = frame.eyes.unwrap();
+		let (left, right) = (eyes.left_gaze.unwrap().direction, eyes.right_gaze.unwrap().direction);
+		for d in [left, right] {
+			assert!(d.x < -0.02 && d.y > 0.02 && d.z > 0.9, "{d:?}");
+		}
+		// 縮めるのは骨だけ。
+		assert!((right.x.asin().to_degrees() + 9.10).abs() < 0.05, "{right:?}");
+		assert!(right.x < left.x, "each eye keeps its own side");
+	}
+
 	#[test]
 	fn accepts_prefixed_head_segment() {
 		let packet = "=head#2.5,-1.5,0.4|leftEye#1.2,-0.4,0.0|rightEye#1.6,-0.6,0.0";
@@ -1513,6 +1540,29 @@ mod tests {
 				.and_then(|body| body.humanoid.as_ref())
 				.is_some_and(|humanoid| humanoid.bones.iter().any(|bone| bone.bone == HumanoidBone::LeftEye))
 		);
+	}
+
+	#[test]
+	fn sparse_mouth_preserves_measured_jaw_and_never_invents_it() {
+		for (fields, expected) in [
+			("mouthPucker#0.4", None),
+			("jawOpen#0", Some(0.)),
+			(
+				"jawOpen#0.55|mouthClose#0|mouthFunnel#0|mouthPucker#0",
+				Some((0.55f32 - 0.08) / 0.92),
+			),
+		] {
+			let packet = format!("head#0,0,0|leftEye#0,0,0|rightEye#0,0,0|{fields}");
+			let frame = parse_ifacialmocap_frame(&packet, "ifm:test", 1).unwrap().to_unmotion_frame(1);
+			let actual = frame
+				.face
+				.unwrap()
+				.expressions
+				.into_iter()
+				.find(|e| e.name == "JawOpen")
+				.map(|e| e.value);
+			assert_eq!(actual, expected);
+		}
 	}
 
 	#[test]

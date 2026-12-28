@@ -8,7 +8,7 @@ use un_motion_frame::{BoneSample, ExpressionSample, HandMotion, HumanoidBone, Sa
 use un_motion_output_vmc::vmc_frame_pose_for_unmotion_frame;
 
 use crate::signal_enrich::{enrich_frame_with_signal_derived_motion, frame_needs_signal_derived_motion};
-use crate::{MotionPart, PartTrackingStatus, StreamId, StreamSnapshot, StreamState, TransformSample, upsert_part_diagnostic};
+use crate::{MotionPart, PartTrackingStatus, RecordTap, StreamId, StreamSnapshot, StreamState, TransformSample, upsert_part_diagnostic};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MotionFrameStreamConfig {
@@ -249,6 +249,83 @@ where
 	})
 }
 
+/// CPAL owns a thread-local stream. Publish into the same latest-frame slot
+/// as camera/UDP sources without creating a camera or waiting on another input.
+pub fn spawn_microphone_stream_worker(
+	stream_id: StreamId,
+	config: crate::MicrophoneConfig,
+) -> anyhow::Result<LatestMotionFrameStreamWorkerHandle> {
+	anyhow::ensure!(config.enabled, "microphone source disabled");
+	let slot = LatestMotionFrameSlot::new();
+	let output = slot.clone();
+	let id = stream_id.clone();
+	let (control_tx, control_rx) = mpsc::channel();
+	let (ready, started) = mpsc::sync_channel(1);
+	let join = thread::Builder::new().name("unm-microphone".into()).spawn(move || {
+		let mut mic = un_motion_microphone::Microphone::default();
+		mic.configure(Ok(config.clone()));
+		mic.read(true);
+		if let Some(err) = mic.error() {
+			let _ = ready.send(Err(err.to_owned()));
+			return;
+		}
+		if ready.send(Ok(())).is_err() {
+			return;
+		}
+		let period = Duration::from_millis(20);
+		let mut next = std::time::Instant::now();
+		let mut state = Arc::new(StreamState::new(id.clone()));
+		let mut seq = 0;
+		let mut retry = None;
+		loop {
+			let now = std::time::Instant::now();
+			if retry.is_some_and(|at| now >= at) {
+				mic.configure(Ok(config.clone()));
+				retry = None;
+			}
+			if let Some(mouth) = mic.read(true) {
+				let stamp = now_unix_ns();
+				let mut frame = UNMotionFrame::new(seq);
+				frame.header.frame_timestamp_ns = stamp;
+				frame.header.expected_dt_ns = Some(period.as_nanos() as u64);
+				frame.mouth = Some(crate::zenoh_output::voice_mouth(mouth));
+				let mut updated = next_stream_state(&state);
+				apply_unmotion_frame_to_stream_state(&mut updated, &frame, stamp);
+				state = Arc::new(updated);
+				output.store(LatestMotionFrame {
+					stream_id: id.clone(),
+					frame: Arc::new(frame),
+					state: state.clone(),
+				});
+				seq += 1;
+			} else if retry.is_none()
+				&& let Some(message) = mic.error()
+			{
+				tracing::warn!(%message,"microphone lost, retrying in two seconds");
+				retry = Some(now + Duration::from_secs(2));
+			}
+			next += period;
+			let end = std::time::Instant::now();
+			if next < end {
+				next = end + period;
+			}
+			if !matches!(control_rx.recv_timeout(next - end), Err(mpsc::RecvTimeoutError::Timeout)) {
+				break;
+			}
+		}
+	})?;
+	started
+		.recv_timeout(Duration::from_secs(10))?
+		.map_err(|msg| anyhow::anyhow!("microphone: {msg}"))?;
+	Ok(LatestMotionFrameStreamWorkerHandle {
+		stream_id,
+		telemetry: None,
+		slot,
+		control_tx,
+		join: Some(join),
+	})
+}
+
 pub fn spawn_latest_motion_frame_stream_worker<S>(
 	config: MotionFrameStreamConfig,
 	source: S,
@@ -258,13 +335,14 @@ where
 	S: MotionFrameSource,
 {
 	let telemetry = source.telemetry_handle();
+	let record = telemetry.as_ref().map(|t| t.record.clone());
 	let mut worker = MotionFrameStreamWorker::new(config, source);
 	let stream_id = worker.stream_id().clone();
 	let slot = LatestMotionFrameSlot::new();
 	let thread_slot = slot.clone();
 	let (control_tx, control_rx) = mpsc::channel();
 	let thread_stream_id = stream_id.clone();
-	let join = thread::spawn(move || run_latest_frame_stream_worker(&mut worker, control_rx, thread_slot, idle_sleep));
+	let join = thread::spawn(move || run_latest_frame_stream_worker(&mut worker, control_rx, thread_slot, record, idle_sleep));
 	Ok(LatestMotionFrameStreamWorkerHandle {
 		stream_id: thread_stream_id,
 		telemetry,
@@ -321,6 +399,7 @@ fn run_latest_frame_stream_worker<S>(
 	worker: &mut MotionFrameStreamWorker<S>,
 	control_rx: Receiver<MotionFrameStreamWorkerControl>,
 	slot: LatestMotionFrameSlot,
+	record: Option<Arc<RecordTap>>,
 	idle_sleep: Duration,
 ) where
 	S: MotionFrameSource,
@@ -334,9 +413,13 @@ fn run_latest_frame_stream_worker<S>(
 			Ok(poll) => {
 				let idle = poll.frame.is_none();
 				if let Some(frame) = poll.frame {
+					let frame = Arc::new(frame);
+					if let Some(record) = &record {
+						record.offer(&frame);
+					}
 					slot.store(LatestMotionFrame {
 						stream_id: poll.stream_id,
-						frame: Arc::new(frame),
+						frame,
 						state: poll.state,
 					});
 				}
@@ -348,6 +431,9 @@ fn run_latest_frame_stream_worker<S>(
 				thread::sleep(idle_sleep);
 			}
 		}
+	}
+	if let Some(Err(error)) = record.map(|record| record.end()) {
+		tracing::warn!(target: "un_motion_runtime::unmotion", %error, "the recording was not finished");
 	}
 }
 
@@ -469,7 +555,12 @@ fn observe_hand_diagnostic(
 
 fn part_for_humanoid_bone(bone: HumanoidBone) -> MotionPart {
 	match bone {
-		HumanoidBone::Head | HumanoidBone::Neck | HumanoidBone::Jaw | HumanoidBone::LeftEye | HumanoidBone::RightEye => MotionPart::Head,
+		HumanoidBone::Head
+		| HumanoidBone::Neck
+		| HumanoidBone::Jaw
+		| HumanoidBone::LeftEye
+		| HumanoidBone::RightEye
+		| HumanoidBone::Unknown => MotionPart::Head,
 		HumanoidBone::LeftShoulder | HumanoidBone::LeftUpperArm | HumanoidBone::LeftLowerArm => MotionPart::LeftArm,
 		HumanoidBone::RightShoulder | HumanoidBone::RightUpperArm | HumanoidBone::RightLowerArm => MotionPart::RightArm,
 		HumanoidBone::LeftHand => MotionPart::LeftHand,
@@ -489,7 +580,7 @@ fn status_for_bone(bone: &BoneSample) -> PartTrackingStatus {
 fn status_for_sample_state(state: SampleState) -> Option<PartTrackingStatus> {
 	match state {
 		SampleState::Valid => Some(PartTrackingStatus::Estimated),
-		SampleState::Held => Some(PartTrackingStatus::Held),
+		SampleState::Held | SampleState::Fallback => Some(PartTrackingStatus::Held),
 		_ => None,
 	}
 }

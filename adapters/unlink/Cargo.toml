@@ -1,0 +1,10 @@
+[package]
+name = "unm-link"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+[dependencies]
+un-motion-frame-link = { version = "=0.1.0" }
+
+un-motion-profile-schema = { path = "../../crates/un-motion-profile-schema" }

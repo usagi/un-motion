@@ -1,4 +1,4 @@
-use un_motion_frame::{Finger, FingerPose, HandMotion, MotionSignalValue, Quatf, TrackingState, TransformSample, UNMotionFrame, Vec3f};
+use un_motion_frame::{Finger, FingerPose, HandMotion, MotionSignalValue, Quatf, TrackingState, TransformSample, UNMotionFrame};
 
 pub(crate) fn enrich_frame_with_signal_derived_motion(frame: &mut UNMotionFrame) -> bool {
 	// This runtime hook is only a compatibility fallback for frames that do not
@@ -46,7 +46,8 @@ fn signal_derived_hand(frame: &UNMotionFrame, side: &str) -> Option<HandMotion> 
 	Some(HandMotion {
 		tracking_state: TrackingState::Valid,
 		confidence: signal_confidence_by_prefix_suffix(frame, &hand_prefix, ".present").unwrap_or(1.0),
-		wrist: signal_derived_wrist(frame, &hand_prefix),
+		// 信号の手首はカメラから見た位置で、前腕を親にした向きではない。
+		wrist: None,
 		fingers: signal_derived_finger_poses(frame, side, &hand_prefix),
 	})
 }
@@ -66,36 +67,6 @@ fn has_signal_derived_hand(frame: &UNMotionFrame, side: &str) -> bool {
 	["thumb", "index", "middle", "ring", "little"]
 		.into_iter()
 		.any(|finger| scalar_signal_by_child_suffix(frame, &hand_prefix, finger, ".curl").is_some())
-}
-
-fn signal_derived_wrist(frame: &UNMotionFrame, hand_prefix: &str) -> Option<TransformSample> {
-	let wrist_prefix = signal_prefix(hand_prefix, "wrist");
-	let translation = match (
-		scalar_signal_by_prefix_suffix(frame, &wrist_prefix, ".x"),
-		scalar_signal_by_prefix_suffix(frame, &wrist_prefix, ".y"),
-		scalar_signal_by_prefix_suffix(frame, &wrist_prefix, ".z"),
-	) {
-		(Some(x), Some(y), Some(z)) => Some(Vec3f { x, y, z }),
-		_ => None,
-	};
-	let rotation = match (
-		scalar_signal_by_prefix_suffix(frame, &wrist_prefix, ".pitch"),
-		scalar_signal_by_prefix_suffix(frame, &wrist_prefix, ".yaw"),
-		scalar_signal_by_prefix_suffix(frame, &wrist_prefix, ".roll"),
-	) {
-		(Some(pitch), Some(yaw), Some(roll)) => Some(euler_radians_to_quatf(pitch * 0.65, yaw * 0.85, roll * 0.55)),
-		_ => None,
-	};
-	if translation.is_none() && rotation.is_none() {
-		return None;
-	}
-	Some(TransformSample {
-		translation,
-		rotation,
-		scale: None,
-		linear_velocity: None,
-		angular_velocity: None,
-	})
 }
 
 fn signal_derived_finger_poses(frame: &UNMotionFrame, side: &str, hand_prefix: &str) -> Vec<FingerPose> {
@@ -134,7 +105,14 @@ fn signal_derived_finger_poses(frame: &UNMotionFrame, side: &str, hand_prefix: &
 				);
 				TransformSample {
 					translation: None,
-					rotation: Some(finger_curl_to_quatf(joint_curl, spread, factor, rest, side, finger_curl)),
+					rotation: Some(to_body_axes(finger_curl_to_quatf(
+						joint_curl,
+						spread,
+						factor,
+						rest,
+						side,
+						finger_curl,
+					))),
 					scale: None,
 					linear_velocity: None,
 					angular_velocity: None,
@@ -148,6 +126,11 @@ fn signal_derived_finger_poses(frame: &UNMotionFrame, side: &str, hand_prefix: &
 		})
 	})
 	.collect()
+}
+
+/// 指の計算は、x と y が体と逆の軸で書かれている。送るのは体と同じ軸。
+fn to_body_axes(q: Quatf) -> Quatf {
+	Quatf { x: -q.x, y: -q.y, ..q }
 }
 
 fn hand_finger_fold(frame: &UNMotionFrame, hand_prefix: &str) -> f32 {
@@ -169,6 +152,7 @@ fn finger_rest_prefix(finger: Finger) -> &'static str {
 		Finger::Middle => "Middle",
 		Finger::Ring => "Ring",
 		Finger::Little => "Little",
+		Finger::Unknown => "",
 	}
 }
 
@@ -425,7 +409,7 @@ mod tests {
 
 		let hand = frame.right_hand.expect("right hand should be enriched from signals");
 		assert_eq!(hand.tracking_state, TrackingState::Valid);
-		assert_eq!(hand.wrist.as_ref().and_then(|wrist| wrist.translation).unwrap().x, 0.1);
+		assert!(hand.wrist.is_none());
 		let index = hand.fingers.iter().find(|pose| pose.finger == Finger::Index).expect("index finger");
 		let rotation = index.joints[1].rotation.expect("index intermediate rotation");
 		let expected_z = (-0.84_f32 * 0.5).sin();

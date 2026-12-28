@@ -5,35 +5,27 @@
 //! iFacialMocap は protocol decode -> `UNMotionFrame` として扱う。下流の Modifier /
 //! Output は MediaPipe raw output や protocol 固有 frame を直接見ない。
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use std::sync::atomic::Ordering;
 use tracing::{info, warn};
-use un_motion_engine_mediapipe_native::{NativeMediaPipeEngineConfig, NativeMediaPipeImageEngine};
 use un_motion_engine_mediapipe_post_process::{
-	FacePoseModelConfig, MediaPipePostProcessConfig, MediaPipePostProcessRules, MediaPipePostProcessor,
+	FacePoseModelConfig, MediaPipePostProcessConfig, MediaPipePostProcessRules, MediaPipePostProcessor, face_scores,
 };
 use un_motion_frame::UNMotionFrame;
 use un_motion_input_file_image::{FileImageEmissionMode, FileImageInputConfig, FileImageInputSource};
 use un_motion_input_file_video::{FileVideoInputConfig, FileVideoInputSource};
-use un_motion_input_webcam_directshow::{
-	DirectShowCaptureConfig, DirectShowWebcamBackend, WebcamImageInputSource as DirectShowWebcamImageInputSource,
-};
+use un_motion_input_webcam_directshow::{DirectShowCaptureConfig, SharedCamera};
 use un_motion_interfaces::{ImageFrame, ImageInputSource, ImageResizeOptions, PixelFormat, ResizeAxis, RgbaColor};
-#[cfg(not(windows))]
-use un_motion_mediapipe_native::DELEGATE_GPU;
-use un_motion_mediapipe_native::{
-	DELEGATE_CPU, DELEGATE_XNNPACK, NativeLiveStreamStats, NativeMediaPipeOptions, NativeMediaPipeOutput, RUNNING_MODE_IMAGE,
-};
+use un_motion_mediapipe_native::{Effort, LiveInferencePacer, NativeMediaPipeImageEngine, NativeMediaPipeOutput, Parts};
 
-use un_motion_runtime::{MotionFrameSource, SourceTelemetryHandle};
+use un_motion_runtime::{MotionFrameSource, Play, ReplaySource, SourceTelemetryHandle};
 
+use crate::camera_care::CameraCare;
+use crate::recognition_worker::RecognitionWorker;
 use crate::runtime_host::{CoreMediaPipePostProcessSettings, CoreMotionFrameStreamConfig, CoreUnmotionResizeConfig};
-
-const LIVE_STREAM_PENDING_INPUT_CAPACITY: usize = 256;
 
 pub(crate) fn open_motion_frame_source(config: &CoreMotionFrameStreamConfig) -> anyhow::Result<Option<CoreMotionFrameSource>> {
 	// VMC 受信エンジンに分岐。profile の `runtime_engine` が `"vmc"` の場合は
@@ -72,16 +64,11 @@ pub(crate) fn open_motion_frame_source(config: &CoreMotionFrameStreamConfig) -> 
 	match config.input_component.as_str() {
 		"file-image" => open_file_image_source(config),
 		"file-video" => open_file_video_source(config),
+		"file-motion" => open_replay_source(config),
 		"webcam-directshow" => open_directshow_source(config),
-		// GUI 上は "Webcam (MediaFoundation)" として表示する。
-		// 内部実装は nokhwa で、現状キャプチャ自体は未対応。
+		// 前の版の設定に残っていることがある。カメラ入力は DirectShow だけなので、理由を伝えて止める。
 		"webcam-nokhwa" | "webcam-mediafoundation" => {
-			// nokhwa 経路は experimental 扱い。`un-motion-input-webcam-nokhwa` のキャプチャ実装が
-			// まだスタブ (常に `Ok(None)`) なので、Core からネイティブ MediaPipe へ画像を渡せない。
-			// v1 では Windows 以外の Webcam 入力はサポート対象外であることを明示する。
-			anyhow::bail!(
-				"Webcam (MediaFoundation) input is experimental and not yet wired into MediaPipe Native; use Webcam (DirectShow) on Windows"
-			)
+			anyhow::bail!("MediaFoundation camera input is not supported; use DirectShow")
 		}
 		_ => Ok(None),
 	}
@@ -142,12 +129,14 @@ fn open_ifacialmocap_receive_source(config: &CoreMotionFrameStreamConfig) -> any
 pub(crate) enum CoreMotionFrameSource {
 	FileImage(Box<CoreImageMotionFrameSource<FileImageInputSource>>),
 	FileVideo(Box<CoreImageMotionFrameSource<FileVideoInputSource>>),
-	DirectShow(Box<CoreImageMotionFrameSource<DirectShowWebcamImageInputSource<DirectShowWebcamBackend>>>),
+	DirectShow(Box<CoreImageMotionFrameSource<SharedCamera>>),
 	/// VMC/UDP 受信エンジン (`UNMotionFrame` を直接生成し Modifier →
 	/// [UNMF/Z, VMC/UDP] に流すコンバータ用)。
 	VmcReceive(Box<un_motion_runtime::VmcUnmotionSource>),
 	/// iFacialMocap UDP 受信エンジン (face / eye / blendshape を `UNMotionFrame` に直接変換)。
 	IfacialMocapReceive(Box<un_motion_runtime::IfacialMocapUnmotionSource>),
+	/// 録った動き。
+	Replay(Box<un_motion_runtime::ReplaySource>),
 }
 
 impl MotionFrameSource for CoreMotionFrameSource {
@@ -158,12 +147,13 @@ impl MotionFrameSource for CoreMotionFrameSource {
 			Self::DirectShow(source) => source.next_frame(),
 			Self::VmcReceive(source) => source.next_frame(),
 			Self::IfacialMocapReceive(source) => source.next_frame(),
+			Self::Replay(source) => source.next_frame(),
 		}
 	}
 
 	fn telemetry_handle(&self) -> Option<un_motion_runtime::SourceTelemetryHandle> {
 		// 各 source が露出するロックフリー atomic counter を Capturer の runtime loop が
-		// `runtime_snapshot` 直前に `load(Relaxed)` し、Supervisor 側で Δcount/Δt として
+		// `runtime_snapshot` 直前に `load(Relaxed)` し、アプリの窓側で Δcount/Δt として
 		// FPS 表示に使う。VMC / iFacialMocap の受信エンジンに加えて、MediaPipe Native
 		// 系 (FileImage / FileVideo / DirectShow) もハンドルを露出する。
 		match self {
@@ -172,13 +162,14 @@ impl MotionFrameSource for CoreMotionFrameSource {
 			Self::DirectShow(source) => MotionFrameSource::telemetry_handle(source.as_ref()),
 			Self::VmcReceive(source) => MotionFrameSource::telemetry_handle(source.as_ref()),
 			Self::IfacialMocapReceive(source) => MotionFrameSource::telemetry_handle(source.as_ref()),
+			Self::Replay(source) => source.telemetry_handle(),
 		}
 	}
 }
 
 pub(crate) struct CoreImageMotionFrameSource<I> {
 	input: I,
-	engine: NativeMediaPipeImageEngine,
+	recognition: RecognitionWorker<SubmittedImageFrame, Box<NativeMediaPipeOutput>>,
 	post_processor: MediaPipePostProcessor,
 	post_process_component: String,
 	input_component: String,
@@ -186,18 +177,18 @@ pub(crate) struct CoreImageMotionFrameSource<I> {
 	input_denoise_temporal_iir_hz: f64,
 	input_denoise_state: InputDenoiseState,
 	runtime_engine: String,
-	live_stream_mode: bool,
-	native_options: NativeMediaPipeOptions,
-	pending_live_stream_inputs: VecDeque<SubmittedImageFrame>,
+	inference_pacer: LiveInferencePacer,
 	/// Capturer 内のロックフリーテレメトリ。`next_frame()` 呼出毎にカメラ/ファイル
 	/// 由来 1 サンプル受信、Engine 推論 1 結果出力としてカウンタを +1 する。
-	/// Supervisor 側でこの差分を周期サンプリングし Capturers 一覧の Src FPS 表示に使う。
+	/// アプリの窓側でこの差分を周期サンプリングし Capturers 一覧の Src FPS 表示に使う。
 	telemetry: SourceTelemetryHandle,
+	/// カメラの時だけ、写り方を見る。
+	care: Option<CameraCare>,
+	asked_fps: f32,
 }
 
 #[derive(Clone, Debug)]
 struct SubmittedImageFrame {
-	timestamp_ms: i64,
 	sequence: u64,
 	capture_timestamp_ns: u64,
 	width: u32,
@@ -209,7 +200,6 @@ struct SubmittedImageFrame {
 impl SubmittedImageFrame {
 	fn from_image(image: &ImageFrame, debug_input_image_path: Option<String>) -> Self {
 		Self {
-			timestamp_ms: image.metadata.capture_timestamp_ns.saturating_div(1_000_000).min(i64::MAX as u64) as i64,
 			sequence: image.metadata.sequence,
 			capture_timestamp_ns: image.metadata.capture_timestamp_ns,
 			width: image.width,
@@ -225,10 +215,9 @@ where
 	I: ImageInputSource + Send + 'static,
 {
 	fn next_frame(&mut self) -> anyhow::Result<Option<UNMotionFrame>> {
-		if self.live_stream_mode
-			&& let Some(frame) = self.drain_live_stream_result()?
-		{
-			return Ok(Some(frame));
+		if let Some((submitted, native)) = self.recognition.poll()? {
+			self.telemetry.atomics.recognized.fetch_add(1, Ordering::Relaxed);
+			return Ok(Some(self.process_native_output_for_submitted(submitted, &native)));
 		}
 		let Some(mut image) = self.input.next_image_frame()? else {
 			return Ok(None);
@@ -238,6 +227,10 @@ where
 			self.telemetry.atomics.observed_source_fps_milli.store(milli_fps, Ordering::Relaxed);
 		}
 		self.telemetry.atomics.raw_received.fetch_add(1, Ordering::Relaxed);
+		if let Some(care) = &mut self.care {
+			care.picture(&image, self.input.observed_source_fps().map(|fps| (fps, self.asked_fps)));
+			self.telemetry.atomics.notices.store(care.notices(), Ordering::Relaxed);
+		}
 		if self.input_denoise_mode != InputDenoiseMode::Off {
 			image = denoise_rgb8_image(
 				&image,
@@ -246,18 +239,15 @@ where
 				&mut self.input_denoise_state,
 			)?;
 		}
-		let debug_input_image_path = self.write_debug_input_image_if_active(&image);
-		let submitted = SubmittedImageFrame::from_image(&image, debug_input_image_path);
-		if self.live_stream_mode {
-			let native = self.engine.process_rgb_frame(&image)?;
-			self.update_native_live_stream_stats();
-			if !record_live_submission_if_accepted(&mut self.pending_live_stream_inputs, submitted, native.return_code) {
-				self.telemetry.atomics.decode_errors.fetch_add(1, Ordering::Relaxed);
-			}
+		// Keep camera telemetry and temporal denoising at capture cadence.
+		if !self.inference_pacer.admit(image.metadata.capture_timestamp_ns) {
 			return Ok(None);
 		}
-		let native = self.engine.process_rgb_frame(&image)?;
-		Ok(Some(self.process_native_output_for_submitted(submitted, &native)))
+		let debug_input_image_path = self.write_debug_input_image_if_active(&image);
+		let submitted = SubmittedImageFrame::from_image(&image, debug_input_image_path);
+		self.telemetry.atomics.submitted.fetch_add(1, Ordering::Relaxed);
+		self.recognition.submit(image, submitted);
+		Ok(None)
 	}
 
 	fn telemetry_handle(&self) -> Option<SourceTelemetryHandle> {
@@ -265,42 +255,10 @@ where
 	}
 }
 
-fn record_live_submission_if_accepted(
-	pending: &mut VecDeque<SubmittedImageFrame>,
-	submitted: SubmittedImageFrame,
-	return_code: i32,
-) -> bool {
-	if return_code != 0 {
-		return false;
-	}
-	pending.push_back(submitted);
-	while pending.len() > LIVE_STREAM_PENDING_INPUT_CAPACITY {
-		pending.pop_front();
-	}
-	true
-}
-
 impl<I> CoreImageMotionFrameSource<I>
 where
 	I: ImageInputSource + Send + 'static,
 {
-	fn drain_live_stream_result(&mut self) -> anyhow::Result<Option<UNMotionFrame>> {
-		let native = self.engine.poll_latest()?;
-		self.update_native_live_stream_stats();
-		if native_live_stream_result_pending(&native) {
-			self.telemetry.atomics.live_stream_poll_misses.fetch_add(1, Ordering::Relaxed);
-			return Ok(None);
-		}
-		let Some(submitted) = self.take_submitted_image_for_native(&native) else {
-			return Ok(None);
-		};
-		Ok(Some(self.process_native_output_for_submitted(submitted, &native)))
-	}
-
-	fn take_submitted_image_for_native(&mut self, native: &NativeMediaPipeOutput) -> Option<SubmittedImageFrame> {
-		take_submitted_image_for_timestamp(&mut self.pending_live_stream_inputs, native.result_timestamp_ms)
-	}
-
 	fn process_native_output_for_submitted(&mut self, submitted: SubmittedImageFrame, native: &NativeMediaPipeOutput) -> UNMotionFrame {
 		self.post_processor.config.input_width = submitted.width;
 		self.post_processor.config.input_height = submitted.height;
@@ -312,12 +270,21 @@ where
 				.process_native_output_with_sequence(submitted.sequence, submitted.capture_timestamp_ns, native)
 		};
 		self.telemetry.atomics.frames_emitted.fetch_add(1, Ordering::Relaxed);
+		#[cfg(all(test, windows))]
+		camera_probe::trace_arms(native, &frame);
 		self.push_debug_analysis_sample(&submitted, native, &frame);
+		self.telemetry
+			.figure
+			.offer(|| figure_points(native, submitted.width as f32 / submitted.height.max(1) as f32));
+		self.telemetry.face.offer(|| face_scores(&native.face));
+		if let Some(care) = &mut self.care {
+			care.found(native, submitted.capture_timestamp_ns);
+		}
 		frame
 	}
 
 	fn write_debug_input_image_if_active(&self, image: &ImageFrame) -> Option<String> {
-		if !self.telemetry.debug.is_active() {
+		if !cfg!(feature = "diagnostic-images") || !self.telemetry.debug.is_active() {
 			return None;
 		}
 		let output_dir = self.telemetry.debug.output_dir()?;
@@ -356,7 +323,6 @@ where
 			"input": {
 				"sequence": submitted.sequence,
 				"captureTimestampNs": submitted.capture_timestamp_ns,
-				"timestampMs": submitted.timestamp_ms,
 				"width": submitted.width,
 				"height": submitted.height,
 				"sourceLabel": submitted.source_label.as_deref(),
@@ -366,94 +332,6 @@ where
 			"unmotionFrame": frame,
 		});
 		self.telemetry.debug.push_sample(sample);
-	}
-
-	fn update_native_live_stream_stats(&mut self) {
-		if !self.live_stream_mode {
-			return;
-		}
-		let Some(stats) = self.engine.live_stream_stats() else {
-			return;
-		};
-		let counters = native_live_stream_frame_counters(self.native_options, stats);
-		self.telemetry.atomics.native_callbacks.store(counters.callbacks, Ordering::Relaxed);
-		self.telemetry
-			.atomics
-			.native_submissions
-			.store(counters.submissions, Ordering::Relaxed);
-		self.telemetry
-			.atomics
-			.native_submission_errors
-			.store(counters.submission_errors, Ordering::Relaxed);
-	}
-}
-
-fn take_submitted_image_for_timestamp(
-	pending: &mut VecDeque<SubmittedImageFrame>,
-	result_timestamp_ms: Option<i64>,
-) -> Option<SubmittedImageFrame> {
-	let Some(result_timestamp_ms) = result_timestamp_ms else {
-		return pending.pop_front();
-	};
-	while pending
-		.front()
-		.is_some_and(|candidate| candidate.timestamp_ms < result_timestamp_ms)
-	{
-		pending.pop_front();
-	}
-	if pending
-		.front()
-		.is_some_and(|candidate| candidate.timestamp_ms == result_timestamp_ms)
-	{
-		pending.pop_front()
-	} else {
-		None
-	}
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct NativeLiveStreamFrameCounters {
-	submissions: u64,
-	submission_errors: u64,
-	callbacks: u64,
-}
-
-fn native_live_stream_frame_counters(options: NativeMediaPipeOptions, stats: NativeLiveStreamStats) -> NativeLiveStreamFrameCounters {
-	if options.enable_holistic != 0 {
-		return NativeLiveStreamFrameCounters {
-			submissions: stats.holistic_submit_count,
-			submission_errors: stats.holistic_submit_error_count,
-			callbacks: stats.holistic_callback_count,
-		};
-	}
-	let mut submissions = None;
-	let mut submission_errors = 0;
-	let mut callbacks = None;
-	let mut include = |submitted: u64, errors: u64, completed: u64| {
-		submissions = Some(submissions.map_or(submitted, |current: u64| current.min(submitted)));
-		submission_errors = submission_errors.max(errors);
-		callbacks = Some(callbacks.map_or(completed, |current: u64| current.min(completed)));
-	};
-	if options.enable_pose != 0 {
-		include(stats.pose_submit_count, stats.pose_submit_error_count, stats.pose_callback_count);
-	}
-	if options.enable_hands != 0 {
-		include(stats.hands_submit_count, stats.hands_submit_error_count, stats.hands_callback_count);
-	}
-	if options.enable_face != 0 {
-		include(stats.face_submit_count, stats.face_submit_error_count, stats.face_callback_count);
-	}
-	if options.enable_gestures != 0 {
-		include(
-			stats.gestures_submit_count,
-			stats.gestures_submit_error_count,
-			stats.gestures_callback_count,
-		);
-	}
-	NativeLiveStreamFrameCounters {
-		submissions: submissions.unwrap_or(0),
-		submission_errors,
-		callbacks: callbacks.unwrap_or(0),
 	}
 }
 
@@ -588,6 +466,22 @@ fn open_file_video_source(config: &CoreMotionFrameStreamConfig) -> anyhow::Resul
 	)?))))
 }
 
+/// 録った動きを流す。認識は動かさない。
+fn open_replay_source(config: &CoreMotionFrameStreamConfig) -> anyhow::Result<Option<CoreMotionFrameSource>> {
+	let path = config
+		.input_path
+		.as_ref()
+		.context("file-motion Motion frame stream requires inputPath")?;
+	let nanos = |seconds: f64| (seconds.clamp(0., 86_400.) * 1e9) as u64;
+	let play = Play {
+		start: nanos(config.input_range.0),
+		end: config.input_range.1.map(nanos),
+		repeat: config.input_repeat,
+	};
+	let source = ReplaySource::open(format!("file-motion:{}", config.profile_stream_id), Path::new(path), play)?;
+	Ok(Some(CoreMotionFrameSource::Replay(Box::new(source))))
+}
+
 fn open_directshow_source(config: &CoreMotionFrameStreamConfig) -> anyhow::Result<Option<CoreMotionFrameSource>> {
 	let (width, height) = capture_dimensions(config);
 	info!(
@@ -601,8 +495,7 @@ fn open_directshow_source(config: &CoreMotionFrameStreamConfig) -> anyhow::Resul
 		"opening DirectShow webcam backend",
 	);
 	let capture_config = DirectShowCaptureConfig::new(width, height, config.input_fps).with_pixel_format(config.input_pixel_format.clone());
-	let backend = DirectShowWebcamBackend::with_capture_config(capture_config);
-	let input = DirectShowWebcamImageInputSource::new(backend, config.device_id.clone());
+	let input = SharedCamera::open(&config.device_id, capture_config, config.camera_exposure)?;
 	Ok(Some(CoreMotionFrameSource::DirectShow(Box::new(open_image_source(
 		config,
 		input,
@@ -620,36 +513,29 @@ fn open_image_source<I>(
 where
 	I: ImageInputSource + Send + 'static,
 {
-	configure_native_mediapipe_env_from_workspace();
-	let options = native_mediapipe_options(config);
+	let parts = recognized_parts(&config.media_pipe_post_process);
+	let together = config.media_pipe_num_threads != Some(1);
 	info!(
 		target: "un_motion_core::unmotion_source",
 		profile_stream_id = %config.profile_stream_id,
-		enable_pose = options.enable_pose,
-		enable_hands = options.enable_hands,
-		enable_face = options.enable_face,
-		enable_holistic = options.enable_holistic,
-		running_mode = options.running_mode,
-		"opening MediaPipe Native engine",
+		face = parts.face,
+		hands = parts.hands,
+		together,
+		"opening picture recognition",
 	);
-	let engine = NativeMediaPipeImageEngine::open_default(NativeMediaPipeEngineConfig {
-		options,
-		include_gestures: false,
-	})
-	.map_err(|error| {
-		warn!(
-			target: "un_motion_core::unmotion_source",
-			profile_stream_id = %config.profile_stream_id,
-			error = %error,
-			"NativeMediaPipeImageEngine::open_default failed (check models/*.task availability and UN_MOTION_MEDIAPIPE_* env)",
-		);
-		error
-	})?;
-	info!(
-		target: "un_motion_core::unmotion_source",
-		profile_stream_id = %config.profile_stream_id,
-		"MediaPipe Native engine opened",
-	);
+	let (mut body, mut details) = NativeMediaPipeImageEngine::new(
+		parts,
+		Effort {
+			together,
+			reuse_still_hands: config.media_pipe_reuse_still_hands,
+		},
+	)
+	.into_stages();
+	let recognition = RecognitionWorker::spawn(
+		move |image| body.read(image),
+		move |image, found| details.read(image, found),
+		together && (parts.face || parts.hands),
+	)?;
 	let post_processor = MediaPipePostProcessor::new(media_pipe_post_process_config(
 		&config.media_pipe_post_process,
 		source_id.clone(),
@@ -663,7 +549,7 @@ where
 
 	Ok(CoreImageMotionFrameSource {
 		input,
-		engine,
+		recognition,
 		post_processor,
 		post_process_component: config.post_process_component.clone(),
 		input_component: config.input_component.clone(),
@@ -671,10 +557,14 @@ where
 		input_denoise_temporal_iir_hz: config.input_denoise_temporal_iir_hz,
 		input_denoise_state: InputDenoiseState::default(),
 		runtime_engine: config.runtime_engine.clone(),
-		live_stream_mode: config.media_pipe_running_mode == "live-stream",
-		native_options: options,
-		pending_live_stream_inputs: VecDeque::new(),
+		inference_pacer: LiveInferencePacer::new(
+			config
+				.media_pipe_inference_fps
+				.filter(|_| config.input_component == "webcam-directshow"),
+		),
 		telemetry,
+		care: (config.input_component == "webcam-directshow").then(CameraCare::default),
+		asked_fps: config.input_fps as f32,
 	})
 }
 
@@ -726,90 +616,11 @@ fn capture_dimensions(config: &CoreMotionFrameStreamConfig) -> (u32, u32) {
 	(config.input_width.unwrap_or(640), config.input_height.unwrap_or(480))
 }
 
-fn native_mediapipe_options(config: &CoreMotionFrameStreamConfig) -> NativeMediaPipeOptions {
-	let mut options = match config.media_pipe_running_mode.as_str() {
-		"image" => NativeMediaPipeOptions {
-			running_mode: RUNNING_MODE_IMAGE,
-			..NativeMediaPipeOptions::desktop_video()
-		},
-		"video" => NativeMediaPipeOptions::desktop_video(),
-		_ => NativeMediaPipeOptions::desktop_live_stream(),
-	};
-
-	let post_process = &config.media_pipe_post_process;
-	let needs_pose = post_process.head_enabled
-		|| post_process.arms_ik_enabled
-		|| post_process.torso_enabled
-		|| post_process.legs_enabled
-		|| post_process.feet_enabled;
-	let needs_face = post_process.head_enabled || post_process.face_enabled;
-	let needs_hands = post_process.hands_enabled || post_process.arms_ik_enabled;
-	if config.media_pipe_holistic_enabled {
-		options.enable_pose = u8::from(needs_pose);
-		options.enable_hands = u8::from(needs_hands);
-		options.enable_face = u8::from(needs_face);
-		options.enable_gestures = 0;
-		options.enable_holistic = 1;
-	} else {
-		options.enable_pose = u8::from(needs_pose);
-		options.enable_hands = u8::from(needs_hands);
-		options.enable_face = u8::from(needs_face);
-		options.enable_holistic = 0;
-	}
-	apply_native_mediapipe_profile_options(config, &mut options);
-	apply_native_mediapipe_env_overrides(&mut options);
-	options
-}
-
-fn apply_native_mediapipe_profile_options(config: &CoreMotionFrameStreamConfig, options: &mut NativeMediaPipeOptions) {
-	if let Some(delegate) = config.media_pipe_delegate.as_deref() {
-		options.delegate = native_mediapipe_delegate_from_str(delegate, options.delegate);
-	}
-	if let Some(num_threads) = config.media_pipe_num_threads {
-		options.delegate_num_threads = num_threads.max(1);
-	}
-	options.holistic_flow_limiter_enabled = u8::from(config.media_pipe_holistic_flow_limiter_enabled);
-	options.holistic_flow_limiter_max_in_flight = config.media_pipe_holistic_flow_limiter_max_in_flight.max(1);
-	options.holistic_flow_limiter_max_in_queue = config.media_pipe_holistic_flow_limiter_max_in_queue;
-}
-
-fn apply_native_mediapipe_env_overrides(options: &mut NativeMediaPipeOptions) {
-	if let Ok(delegate) = std::env::var("UN_MOTION_MEDIAPIPE_DELEGATE") {
-		options.delegate = native_mediapipe_delegate_from_str(&delegate, options.delegate);
-	}
-	if let Ok(value) = std::env::var("UN_MOTION_MEDIAPIPE_NUM_THREADS")
-		&& let Ok(num_threads) = value.trim().parse::<u32>()
-	{
-		options.delegate_num_threads = num_threads;
-	}
-	if let Ok(value) = std::env::var("UN_MOTION_MEDIAPIPE_HOLISTIC_FLOW_LIMITER") {
-		options.holistic_flow_limiter_enabled =
-			u8::from(!matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
-	}
-	if let Ok(value) = std::env::var("UN_MOTION_MEDIAPIPE_HOLISTIC_FLOW_MAX_IN_FLIGHT")
-		&& let Ok(max_in_flight) = value.trim().parse::<u32>()
-	{
-		options.holistic_flow_limiter_max_in_flight = max_in_flight.max(1);
-	}
-	if let Ok(value) = std::env::var("UN_MOTION_MEDIAPIPE_HOLISTIC_FLOW_MAX_IN_QUEUE")
-		&& let Ok(max_in_queue) = value.trim().parse::<u32>()
-	{
-		options.holistic_flow_limiter_max_in_queue = max_in_queue;
-	}
-}
-
-fn native_mediapipe_delegate_from_str(delegate: &str, current: u8) -> u8 {
-	match delegate.trim().to_ascii_lowercase().as_str() {
-		"xnnpack" => DELEGATE_XNNPACK,
-		"cpu" | "tflite" => DELEGATE_CPU,
-		#[cfg(not(windows))]
-		"gpu" => DELEGATE_GPU,
-		#[cfg(windows)]
-		"gpu" => {
-			warn!("Native MediaPipe GPU delegate is not available in Windows builds; keeping current delegate");
-			current
-		}
-		_ => current,
+/// 使わない部分のモデルは動かさない。
+fn recognized_parts(post_process: &CoreMediaPipePostProcessSettings) -> Parts {
+	Parts {
+		face: post_process.head_enabled || post_process.face_enabled,
+		hands: post_process.hands_enabled || post_process.arms_ik_enabled,
 	}
 }
 
@@ -837,6 +648,7 @@ fn media_pipe_post_process_config(
 			enabled: model.enabled,
 			neutral_nose_drop_eye_mouth: model.neutral_nose_drop_eye_mouth,
 		}),
+		face_fit: post_process.face_fit.clone(),
 		rules: MediaPipePostProcessRules {
 			anatomical_constraints: post_process.post_process_rules.anatomical_constraints,
 			hold_lost_landmarks: post_process.post_process_rules.hold_lost_landmarks,
@@ -844,20 +656,17 @@ fn media_pipe_post_process_config(
 			limit_rotation_jumps: post_process.post_process_rules.limit_rotation_jumps,
 			head_source_switch_blend: post_process.post_process_rules.head_source_switch_blend,
 			lost_signal_behavior: post_process.post_process_rules.lost_signal_behavior.clone(),
-			lost_signal_rest_pose_blend: post_process.post_process_rules.lost_signal_rest_pose_blend,
 			lost_signal_hold_seconds: post_process.post_process_rules.lost_signal_hold_seconds,
 			lost_signal_head_behavior: post_process.post_process_rules.lost_signal_head_behavior.clone(),
-			lost_signal_head_rest_pose_blend: post_process.post_process_rules.lost_signal_head_rest_pose_blend,
 			lost_signal_head_hold_seconds: post_process.post_process_rules.lost_signal_head_hold_seconds,
 			lost_signal_hands_behavior: post_process.post_process_rules.lost_signal_hands_behavior.clone(),
-			lost_signal_hands_rest_pose_blend: post_process.post_process_rules.lost_signal_hands_rest_pose_blend,
 			lost_signal_hands_hold_seconds: post_process.post_process_rules.lost_signal_hands_hold_seconds,
 			lost_signal_arms_behavior: post_process.post_process_rules.lost_signal_arms_behavior.clone(),
-			lost_signal_arms_rest_pose_blend: post_process.post_process_rules.lost_signal_arms_rest_pose_blend,
 			lost_signal_arms_hold_seconds: post_process.post_process_rules.lost_signal_arms_hold_seconds,
 			lost_signal_recovery_seconds: post_process.post_process_rules.lost_signal_recovery_seconds,
+			lean_scale: post_process.post_process_rules.lean_scale,
+			signs: post_process.post_process_rules.signs,
 			head_from_pose: post_process.post_process_rules.head_from_pose,
-			head_from_face_matrix: post_process.post_process_rules.head_from_face_matrix,
 			head_reconcile: post_process.post_process_rules.head_reconcile,
 			neutral_eye_fallback: post_process.post_process_rules.neutral_eye_fallback,
 			hand_camera_target: post_process.post_process_rules.hand_camera_target,
@@ -873,28 +682,38 @@ fn media_pipe_post_process_config(
 	}
 }
 
-fn native_live_stream_result_pending(native: &NativeMediaPipeOutput) -> bool {
-	native.result_timestamp_ms.is_none() || (native.return_code == 30 && !native_output_has_landmarks(native))
-}
-
-fn native_output_has_landmarks(native: &NativeMediaPipeOutput) -> bool {
-	native.pose.landmark_count > 0
-		|| native.pose.world_landmark_count > 0
-		|| native.hands.hand_count > 0
-		|| native.face.landmark_count > 0
-		|| native.holistic.pose.landmark_count > 0
-		|| native.holistic.pose.world_landmark_count > 0
-		|| native.holistic.left_hand.landmark_count > 0
-		|| native.holistic.left_hand.world_landmark_count > 0
-		|| native.holistic.right_hand.landmark_count > 0
-		|| native.holistic.right_hand.world_landmark_count > 0
-		|| native.holistic.face.landmark_count > 0
+/// 画面に描く分だけを抜き出す。顔は、頭の位置と傾きが分かる5点だけにする。
+fn figure_points(native: &NativeMediaPipeOutput, aspect: f32) -> un_motion_runtime::FigurePoints {
+	let at = |p: &un_motion_mediapipe_native::NativeLandmark| [p.x * aspect, p.y];
+	let NativeMediaPipeOutput { pose, hands, face } = native;
+	let hand = |right: bool| {
+		hands
+			.hands
+			.iter()
+			.take(hands.hand_count as usize)
+			.find(|h| h.handedness_is_right == u8::from(right))
+			.map(|h| h.landmarks.iter().map(at).collect())
+	};
+	let arm = |first: usize| {
+		(pose.landmark_count > 16).then(|| {
+			let joints = [0, 2, 4].map(|step| &pose.landmarks[first + step]);
+			(joints.map(at), joints.map(|p| p.visibility))
+		})
+	};
+	un_motion_runtime::FigurePoints {
+		head: (face.landmark_count > 454).then(|| un_motion_runtime::HeadPoints {
+			top: at(&face.landmarks[10]),
+			chin: at(&face.landmarks[152]),
+			sides: [at(&face.landmarks[454]), at(&face.landmarks[234])],
+			nose: at(&face.landmarks[1]),
+		}),
+		arms: [arm(11), arm(12)],
+		hands: [hand(false), hand(true)],
+	}
 }
 
 fn native_output_debug_json(native: &NativeMediaPipeOutput) -> serde_json::Value {
 	serde_json::json!({
-		"returnCode": native.return_code,
-		"resultTimestampMs": native.result_timestamp_ms,
 		"pose": {
 			"landmarkCount": native.pose.landmark_count,
 			"worldLandmarkCount": native.pose.world_landmark_count,
@@ -917,23 +736,7 @@ fn native_output_debug_json(native: &NativeMediaPipeOutput) -> serde_json::Value
 		"face": {
 			"landmarkCount": native.face.landmark_count,
 			"confidence": native.face.confidence,
-			"matrixRows": native.face.matrix_rows,
-			"matrixCols": native.face.matrix_cols,
-			"matrix": native.face.matrix,
 			"landmarks": landmarks_debug_json(&native.face.landmarks, native.face.landmark_count),
-		},
-		"holistic": {
-			"poseLandmarkCount": native.holistic.pose.landmark_count,
-			"leftHandLandmarkCount": native.holistic.left_hand.landmark_count,
-			"rightHandLandmarkCount": native.holistic.right_hand.landmark_count,
-			"faceLandmarkCount": native.holistic.face.landmark_count,
-			"poseLandmarks": landmarks_debug_json(&native.holistic.pose.landmarks, native.holistic.pose.landmark_count),
-			"poseWorldLandmarks": landmarks_debug_json(&native.holistic.pose.world_landmarks, native.holistic.pose.world_landmark_count),
-			"leftHandLandmarks": landmarks_debug_json(&native.holistic.left_hand.landmarks, native.holistic.left_hand.landmark_count),
-			"leftHandWorldLandmarks": landmarks_debug_json(&native.holistic.left_hand.world_landmarks, native.holistic.left_hand.world_landmark_count),
-			"rightHandLandmarks": landmarks_debug_json(&native.holistic.right_hand.landmarks, native.holistic.right_hand.landmark_count),
-			"rightHandWorldLandmarks": landmarks_debug_json(&native.holistic.right_hand.world_landmarks, native.holistic.right_hand.world_landmark_count),
-			"faceLandmarks": landmarks_debug_json(&native.holistic.face.landmarks, native.holistic.face.landmark_count),
 		},
 	})
 }
@@ -985,90 +788,6 @@ fn write_debug_rgb_png(image: &ImageFrame, path: &Path) -> anyhow::Result<()> {
 	.map_err(Into::into)
 }
 
-fn configure_native_mediapipe_env_from_workspace() {
-	// `current_dir` だけだと Capturer の cwd が workspace root と一致しない経路
-	// (Supervisor からの起動や release zip の隣で起動する経路) で models/*.task を見失う。
-	// `current_exe()` の ancestors と `CARGO_MANIFEST_DIR` の祖先からも `models/` を探す。
-	let mut roots: Vec<std::path::PathBuf> = Vec::new();
-	if let Ok(current_dir) = std::env::current_dir() {
-		roots.push(current_dir);
-	}
-	if let Ok(current_exe) = std::env::current_exe() {
-		for ancestor in current_exe.ancestors() {
-			roots.push(ancestor.to_path_buf());
-		}
-	}
-	// `CARGO_MANIFEST_DIR` は un-motion-core crate dir なので、workspace root はその祖先。
-	for ancestor in Path::new(env!("CARGO_MANIFEST_DIR")).ancestors() {
-		roots.push(ancestor.to_path_buf());
-	}
-
-	let mut found_pose = false;
-	let mut found_hand = false;
-	let mut found_face = false;
-	let mut found_holistic = false;
-	let mut found_root: Option<std::path::PathBuf> = None;
-	for root in &roots {
-		let pose_model = root.join("models/pose_landmarker_lite.task");
-		let hand_model = root.join("models/hand_landmarker.task");
-		let face_model = root.join("models/face_landmarker.task");
-		let holistic_model = root.join("models/holistic_landmarker.task");
-		if pose_model.exists() && !found_pose {
-			unsafe {
-				std::env::set_var("UN_MOTION_MEDIAPIPE_MODEL", &pose_model);
-			}
-			found_pose = true;
-			if found_root.is_none() {
-				found_root = Some(root.clone());
-			}
-		}
-		if hand_model.exists() && !found_hand {
-			unsafe {
-				std::env::set_var("UN_MOTION_MEDIAPIPE_HAND_MODEL", &hand_model);
-			}
-			found_hand = true;
-		}
-		if face_model.exists() && !found_face {
-			unsafe {
-				std::env::set_var("UN_MOTION_MEDIAPIPE_FACE_MODEL", &face_model);
-			}
-			found_face = true;
-		}
-		if holistic_model.exists() && !found_holistic {
-			unsafe {
-				std::env::set_var("UN_MOTION_MEDIAPIPE_HOLISTIC_MODEL", &holistic_model);
-			}
-			found_holistic = true;
-		}
-		if found_pose && found_hand && found_face && found_holistic {
-			break;
-		}
-	}
-	unsafe {
-		std::env::set_var("UN_MOTION_MEDIAPIPE_QUIET", "1");
-		std::env::set_var("UN_MOTION_MEDIAPIPE_LOG_LEVEL", "3");
-		std::env::set_var("TF_CPP_MIN_LOG_LEVEL", "3");
-		std::env::set_var("GLOG_minloglevel", "2");
-	}
-	if found_pose {
-		info!(
-			target: "un_motion_core::unmotion_source",
-			pose = found_pose,
-			hand = found_hand,
-			face = found_face,
-			holistic = found_holistic,
-			root = ?found_root,
-			"MediaPipe Native model files resolved",
-		);
-	} else {
-		warn!(
-			target: "un_motion_core::unmotion_source",
-			searched_roots = ?roots,
-			"MediaPipe Native model file pose_landmarker_lite.task not found; engine open will likely fail",
-		);
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1108,79 +827,46 @@ mod tests {
 	}
 
 	#[test]
-	fn live_submission_tracking_keeps_only_successful_bounded_inputs() {
-		let mut pending = VecDeque::new();
-		for sequence in 0..=LIVE_STREAM_PENDING_INPUT_CAPACITY as u64 {
-			assert!(record_live_submission_if_accepted(
-				&mut pending,
-				SubmittedImageFrame {
-					timestamp_ms: sequence as i64,
-					sequence,
-					capture_timestamp_ns: sequence * 1_000_000,
-					width: 1,
-					height: 1,
-					source_label: None,
-					debug_input_image_path: None,
-				},
-				0,
-			));
-		}
-		let rejected = pending.back().cloned().expect("tracked frame");
-		assert!(!record_live_submission_if_accepted(&mut pending, rejected, 52));
-
-		assert_eq!(pending.len(), LIVE_STREAM_PENDING_INPUT_CAPACITY);
-		assert_eq!(pending.front().map(|frame| frame.sequence), Some(1));
-		assert_eq!(
-			pending.back().map(|frame| frame.sequence),
-			Some(LIVE_STREAM_PENDING_INPUT_CAPACITY as u64)
-		);
+	fn unused_parts_are_not_recognized() {
+		let mut settings = CoreMediaPipePostProcessSettings {
+			head_enabled: false,
+			face_enabled: false,
+			hands_enabled: false,
+			arms_ik_enabled: false,
+			..Default::default()
+		};
+		assert_eq!(recognized_parts(&settings), Parts { face: false, hands: false });
+		settings.head_enabled = true;
+		settings.arms_ik_enabled = true;
+		assert_eq!(recognized_parts(&settings), Parts { face: true, hands: true });
 	}
 
 	#[test]
-	fn live_result_requires_exact_input_timestamp() {
-		let submitted = |timestamp_ms| SubmittedImageFrame {
-			timestamp_ms,
-			sequence: timestamp_ms as u64,
-			capture_timestamp_ns: timestamp_ms as u64 * 1_000_000,
-			width: 1,
-			height: 1,
-			source_label: None,
-			debug_input_image_path: None,
+	fn a_picture_file_becomes_motion() {
+		let mut config = crate::runtime_host::camera_probe_config();
+		config.input_component = "file-image".into();
+		config.input_path = Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/pose/pose-T.png").into());
+		config.input_repeat = true;
+		let mut source = open_motion_frame_source(&config).unwrap().unwrap();
+		source.telemetry_handle().unwrap().figure.read();
+		let start = std::time::Instant::now();
+		let frame = loop {
+			if let Some(frame) = source.next_frame().unwrap() {
+				break frame;
+			}
+			assert!(start.elapsed().as_secs() < 20, "no motion");
+			std::thread::sleep(std::time::Duration::from_millis(1));
 		};
-		let mut pending = VecDeque::from([submitted(10), submitted(12)]);
-
-		assert!(take_submitted_image_for_timestamp(&mut pending, Some(11)).is_none());
-		assert_eq!(pending.front().map(|frame| frame.timestamp_ms), Some(12));
-		assert_eq!(
-			take_submitted_image_for_timestamp(&mut pending, Some(12)).map(|frame| frame.sequence),
-			Some(12)
-		);
-	}
-
-	#[test]
-	fn native_live_stream_counters_aggregate_enabled_tasks_without_allocating_lists() {
-		let options = NativeMediaPipeOptions {
-			enable_holistic: 0,
-			enable_pose: 1,
-			enable_hands: 1,
-			enable_face: 0,
-			enable_gestures: 0,
-			..Default::default()
-		};
-		let stats = NativeLiveStreamStats {
-			pose_submit_count: 12,
-			pose_submit_error_count: 1,
-			pose_callback_count: 10,
-			hands_submit_count: 11,
-			hands_submit_error_count: 3,
-			hands_callback_count: 9,
-			..Default::default()
-		};
-
-		let counters = native_live_stream_frame_counters(options, stats);
-
-		assert_eq!(counters.submissions, 11);
-		assert_eq!(counters.submission_errors, 3);
-		assert_eq!(counters.callbacks, 9);
+		assert!(frame.body.unwrap().humanoid.unwrap().bones.len() > 4);
+		assert!(frame.face.unwrap().head.is_some());
+		let telemetry = source.telemetry_handle().unwrap();
+		let figure = telemetry.figure.read().unwrap();
+		assert!(figure.head.is_some() && figure.arms.iter().all(Option::is_some));
+		let count = telemetry.atomics.snapshot();
+		assert!(count.submitted >= 1 && count.recognized == 1 && count.frames_emitted == 1);
 	}
 }
+
+#[cfg(all(test, windows))]
+#[path = "camera_probe.rs"]
+mod camera_probe;

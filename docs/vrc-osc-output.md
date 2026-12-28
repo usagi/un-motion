@@ -300,7 +300,7 @@ error_count
 last_error
 ```
 
-## Core / Supervisor 接続
+## 本体への接続
 
 Core runtime:
 
@@ -314,12 +314,6 @@ Profile schema:
 
 - `ProfileRuntimeSettings` に `vrc_osc_*` fields を追加。
 - TOML / JSON roundtrip test を追加。
-
-Supervisor:
-
-- profile detail view に `vrcOscEnabled`、`vrcOscTargetAddr`、`vrcOscSendOnlyWhenVrchatRunning`、`vrcOscProcessPollIntervalSecs`、`vrcOscParameterPrefix` を追加。
-- Output section に `VRC (VRCFT) / OSC` group を追加。
-- telemetry panel に VRC OSC target、VRChat detected、sent/skipped/error を表示。
 
 Config examples:
 

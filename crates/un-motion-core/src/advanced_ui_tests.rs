@@ -1,4 +1,4 @@
-//! Profiles saved by the ordinary isolated Supervisor UI, then reopened.
+//! Profiles saved by the ordinary isolated window, then reopened.
 //! This checks persisted UI values at the Capturer configuration boundary;
 //! it does not start a camera, engine, or output transport.
 use super::*;

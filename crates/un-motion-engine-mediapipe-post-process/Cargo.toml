@@ -9,7 +9,9 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-un-motion-frame = "1.1.0"
-un-motion-engine-mediapipe-types = { path = "../un-motion-engine-mediapipe-types" }
+un-motion-frame = { workspace = true }
 un-motion-interfaces = { path = "../un-motion-interfaces" }
 un-motion-mediapipe-native = { path = "../un-motion-mediapipe-native" }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

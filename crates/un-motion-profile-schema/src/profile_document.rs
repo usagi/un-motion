@@ -23,7 +23,7 @@ const MAX_PROFILE_SOURCES: usize = 4_096;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreProfileDocument {
-	#[serde(default = "default_profiles")]
+	/// 欠けていれば断る。書き忘れを「全部消す」と取り違えないように。
 	pub profiles: Vec<CoreProfileDocumentProfile>,
 	#[serde(default)]
 	pub profile_sources: Vec<CoreProfileDocumentSource>,
@@ -154,7 +154,7 @@ impl CoreProfileDocumentStore {
 
 	/// `from_root` のエイリアス。意図を明示するためだけに名前を変えた版で、
 	/// 「ユーザーディレクトリ (例: `%APPDATA%\UN Motion\`) を root として扱う」
-	/// 用途で呼ぶ。Phase E settings policy: Capturer / Supervisor は workspace
+	/// 用途で呼ぶ。Phase E settings policy: Capturer / アプリの窓は workspace
 	/// `conf.toml` ではなく `%APPDATA%` (Linux なら `$XDG_CONFIG_HOME`) を user
 	/// store として共有する。
 	pub fn from_user_dir(user_root: impl Into<PathBuf>) -> Self {
@@ -438,6 +438,7 @@ impl CoreProfileDocumentStore {
 		for (path, raw) in profile_files {
 			atomic_write(&path, raw.as_bytes()).with_context(|| format!("failed to write profile {}", path.display()))?;
 		}
+		self.keep_unlisted_files(&normalized, &next_profiles)?;
 
 		let conf_raw = format_profile_metadata(
 			&self.conf_path,
@@ -462,6 +463,48 @@ impl CoreProfileDocumentStore {
 		remove_path_if_exists(&next_conf)?;
 		remove_path_if_exists(&marker)?;
 		Ok(normalized)
+	}
+
+	/// 置き場所には、一覧に載っていないファイルもあり得る。総入れ替えで失わないよう、新しい側へ写す。
+	fn keep_unlisted_files(&self, document: &CoreProfileDocument, next_profiles: &Path) -> anyhow::Result<()> {
+		let listed = load_conf_document(&self.conf_path)?
+			.as_ref()
+			.and_then(profile_manifest_from_document);
+		let entries = match fs::read_dir(&self.profiles_dir) {
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+			entries => entries.with_context(|| format!("failed to read profiles directory {}", self.profiles_dir.display()))?,
+		};
+		for entry in entries {
+			let path = entry?.path();
+			if !path.is_file() {
+				continue;
+			}
+			if path.extension().is_some_and(|ext| ext == "toml") {
+				let id = read_bounded_utf8(&path)
+					.ok()
+					.and_then(|raw| toml::from_str::<CoreProfileFile>(&raw).ok())
+					.map(|profile| profile.id);
+				let known = |id: &String| {
+					listed.as_ref().is_none_or(|ids| ids.contains(id)) || document.profiles.iter().any(|profile| profile.id == *id)
+				};
+				if id.as_ref().is_some_and(known) {
+					continue;
+				}
+			}
+			let (stem, ext) = (
+				path.file_stem().unwrap_or_default().to_string_lossy(),
+				path.extension()
+					.map(|ext| format!(".{}", ext.to_string_lossy()))
+					.unwrap_or_default(),
+			);
+			let kept = std::iter::once(format!("{stem}{ext}"))
+				.chain((2_u32..).map(|n| format!("{stem}-{n}{ext}")))
+				.map(|name| next_profiles.join(name))
+				.find(|kept| !kept.exists())
+				.context("no free file name")?;
+			fs::copy(&path, &kept).with_context(|| format!("failed to keep {}", path.display()))?;
+		}
+		Ok(())
 	}
 
 	fn store_root(&self) -> &Path {
@@ -597,6 +640,9 @@ pub fn normalize_profile_document(mut document: CoreProfileDocument) -> CoreProf
 		}
 		profile.icon_path = normalize_optional_string(profile.icon_path.clone());
 		profile.group = profile.group.trim().to_string();
+		if let Some(pipeline) = &mut profile.pipeline_components {
+			update_input_denoise(pipeline);
+		}
 		let pipeline_engine = profile
 			.pipeline_components
 			.as_ref()
@@ -611,6 +657,7 @@ pub fn normalize_profile_document(mut document: CoreProfileDocument) -> CoreProf
 				.map(ToOwned::to_owned)
 				.or(pipeline_engine)
 				.or_else(|| Some("mediapipe-native".to_string()));
+			runtime.media_pipe_num_threads = runtime.media_pipe_num_threads.filter(|&threads| threads == 1);
 		} else if let Some(engine) = pipeline_engine {
 			profile.runtime_selection = Some(ProfileRuntimeSettings {
 				engine: Some(engine),
@@ -625,6 +672,24 @@ pub fn normalize_profile_document(mut document: CoreProfileDocument) -> CoreProf
 	document.next_profile_index = document.next_profile_index.max(default_next_profile_index());
 	document.next_source_index = document.next_source_index.max(default_next_source_index());
 	document
+}
+
+/// 以前は、ノイズ取りの強さを方式の名前に入れていた。
+fn update_input_denoise(pipeline: &mut ProfilePipelineComponents) {
+	let Some(mode) = &pipeline.input_denoise_mode else { return };
+	let mode = mode.trim().to_ascii_lowercase().replace('_', "-");
+	let hz = match mode.as_str() {
+		"on" | "true" | "temporal-iir" => None,
+		_ => match mode
+			.strip_prefix("temporal-iir-")
+			.and_then(|rest| rest.strip_suffix("hz")?.parse::<f32>().ok())
+		{
+			Some(hz) => Some(hz),
+			None => return,
+		},
+	};
+	pipeline.input_denoise_mode = Some("temporal-iir".to_string());
+	pipeline.input_denoise_temporal_iir_hz = pipeline.input_denoise_temporal_iir_hz.or(hz);
 }
 
 /// 一覧表示用: `runtime_selection.engine` を使う。
@@ -777,6 +842,7 @@ fn normalize_runtime_engine_id(engine: &str) -> Option<&'static str> {
 		"media-pipe-native" | "mediapipe-native" => Some("mediapipe-native"),
 		"vmc" => Some("vmc"),
 		"ifacialmocap" => Some("ifacialmocap"),
+		"microphone" => Some("microphone"),
 		_ => None,
 	}
 }
@@ -1057,6 +1123,58 @@ fn format_profile_metadata(path: &Path, active_profile_id: &str, profile_order: 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn saving_keeps_the_files_that_are_not_listed() {
+		let dir = tempfile::tempdir().unwrap();
+		let store = CoreProfileDocumentStore::from_user_dir(dir.path());
+		let mut document = CoreProfileDocument::default();
+		document.profiles.push(CoreProfileDocumentProfile {
+			id: "gone".into(),
+			..document.profiles[0].clone()
+		});
+		store.save(document.clone()).unwrap();
+		let put = |name: &str, text: &str| fs::write(store.profiles_dir().join(name), text).unwrap();
+		put("shared.toml", "id = 'shared'\nname = 'もらった設定'\n");
+		put("memo.txt", "覚え書き");
+		document.profiles.pop();
+		for _ in 0..2 {
+			store.save(document.clone()).unwrap();
+			let mut names: Vec<_> = fs::read_dir(store.profiles_dir())
+				.unwrap()
+				.map(|e| e.unwrap().file_name().into_string().unwrap())
+				.collect();
+			names.sort();
+			assert_eq!(names, ["memo.txt", "shared.toml", "unknown-default.toml"]);
+		}
+		assert_eq!(store.load().unwrap().profiles.len(), 1);
+	}
+
+	#[test]
+	fn a_document_without_profiles_is_refused() {
+		assert!(serde_json::from_str::<CoreProfileDocument>("{}").is_err());
+	}
+
+	#[test]
+	fn old_names_of_the_noise_filter_carry_their_strength() {
+		for (old, mode, hz) in [
+			("temporal_iir_6hz", "temporal-iir", Some(6.)),
+			("on", "temporal-iir", None),
+			("off", "off", None),
+		] {
+			let mut document = CoreProfileDocument::default();
+			document.profiles[0].pipeline_components = Some(ProfilePipelineComponents {
+				input_denoise_mode: Some(old.into()),
+				..Default::default()
+			});
+			let document = normalize_profile_document(document);
+			let pipeline = document.profiles[0].pipeline_components.as_ref().unwrap();
+			assert_eq!(
+				(pipeline.input_denoise_mode.as_deref(), pipeline.input_denoise_temporal_iir_hz),
+				(Some(mode), hz)
+			);
+		}
+	}
 
 	#[test]
 	fn unknown_creation_time_stays_stable_across_reads_and_first_edit() {
@@ -1744,6 +1862,34 @@ mirrorCorrectionEnabled = true
 	}
 
 	#[test]
+	fn standalone_microphone_survives_profile_reopen() {
+		let root = temp_root("roundtrip-standalone-mic");
+		fs::write(
+			root.join("profiles/default.toml"),
+			r#"
+id = "default"
+name = "Mic"
+[runtimeSelection]
+engine = "microphone"
+microphoneEnabled = false
+microphoneGain = 1.3
+zenohEnabled = true
+zenohKeyExpr = "un-motion/mic/default"
+"#,
+		)
+		.unwrap();
+		let store = CoreProfileDocumentStore::from_root(&root);
+		store.save(store.load().unwrap()).unwrap();
+		let doc = store.load().unwrap();
+		let settings = doc.profiles[0].runtime_selection.as_ref().unwrap();
+		assert_eq!(settings.engine.as_deref(), Some("microphone"));
+		assert_eq!(settings.microphone_enabled, Some(false));
+		assert_eq!(settings.microphone_gain, Some(1.3));
+		assert_eq!(settings.zenoh_key_expr.as_deref(), Some("un-motion/mic/default"));
+		fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
 	fn store_roundtrips_nested_runtime_selection() {
 		let root = temp_root("roundtrip-runtime-selection");
 		fs::write(
@@ -1817,6 +1963,55 @@ headEnabled = true
 				.and_then(|runtime| runtime.engine.as_deref()),
 			Some("mediapipe-native")
 		);
+	}
+
+	#[test]
+	fn a_profile_from_1_x_loses_only_the_retired_recognition_settings() {
+		let root = tempfile::tempdir().unwrap();
+		let store = CoreProfileDocumentStore::from_root(root.path());
+		fs::create_dir_all(store.profiles_dir()).unwrap();
+		let old = r#"
+id = "old"
+name = "Old"
+
+[runtimeSelection]
+engine = "mediapipe-native"
+device = "dshow0:Camera"
+mediaPipeRunningMode = "video"
+mediaPipeHolisticEnabled = false
+mediaPipeDelegate = "xnnpack"
+mediaPipeNumThreads = 4
+mediaPipeInferenceFps = 45
+mediaPipeHolisticFlowLimiterEnabled = true
+mediaPipeHolisticFlowLimiterMaxInFlight = 1
+mediaPipeHolisticFlowLimiterMaxInQueue = 1
+
+[runtimeSelection.modifier.postProcessRules]
+headFromFaceMatrix = true
+fingerDerived = false
+"#;
+		for (threads, kept) in [("4", None), ("1", Some(1))] {
+			let text = old.replace("Threads = 4", &format!("Threads = {threads}"));
+			fs::write(store.profiles_dir().join("old.toml"), text).unwrap();
+			let document = store.load().unwrap();
+			let runtime = document.profiles[0].runtime_selection.clone().unwrap();
+			assert_eq!(runtime.device.as_deref(), Some("dshow0:Camera"));
+			assert_eq!(runtime.media_pipe_num_threads, kept);
+			assert_eq!(runtime.media_pipe_inference_fps, Some(45));
+			let rules = runtime.modifier.unwrap().post_process_rules.unwrap();
+			assert_eq!(rules.finger_derived, Some(false));
+			store.save(document).unwrap();
+			// 保存するとファイル名は表示名に変わる。古いファイルは残らない。
+			let files = fs::read_dir(store.profiles_dir()).unwrap().map(|f| f.unwrap().path());
+			let files = files.filter(|f| f.extension().is_some_and(|e| e == "toml")).collect::<Vec<_>>();
+			let [file] = files.as_slice() else { panic!("{files:?}") };
+			let saved = fs::read_to_string(file).unwrap();
+			fs::remove_file(file).unwrap();
+			for gone in ["RunningMode", "Holistic", "Delegate", "FaceMatrix"] {
+				assert!(!saved.contains(gone), "{gone} remains");
+			}
+			assert!(saved.contains("mediaPipeInferenceFps = 45") && saved.contains("dshow0:Camera"));
+		}
 	}
 
 	#[test]

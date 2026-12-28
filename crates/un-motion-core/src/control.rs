@@ -10,8 +10,9 @@ use anyhow::{Context, anyhow, bail};
 use arc_swap::ArcSwapOption;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast};
+use un_motion_engine_mediapipe_post_process::{FACE_STEPS, FaceMeasure};
 use un_motion_frame::UNMotionFrame;
-use un_motion_runtime::RuntimeSnapshot;
+use un_motion_runtime::{LanOutput, RuntimeSnapshot};
 
 use un_motion_profile_schema::{
 	CoreProfile, CoreProfileDocument, CoreProfileDocumentStore, document_from_profiles, document_profiles, normalize_profile_document,
@@ -60,7 +61,7 @@ pub struct CoreApiConfig {
 	/// Actix Web API worker threads for this process.
 	///
 	/// Actix defaults this to system logical cores per process, which is too
-	/// expensive when Supervisor launches multiple Capturer processes.
+	/// expensive when the window launches multiple Capturer processes.
 	pub api_worker_threads: usize,
 	/// HTTP API listener が listen を開始する前に `start_runtime` を一度呼び、
 	/// `selected_profile_id` で MediaPipe / Zenoh / VMC ワーカーを起動するか。
@@ -239,6 +240,14 @@ struct CoreMutableState {
 	runtime_snapshot: Option<RuntimeSnapshot>,
 }
 
+/// 測って得た物の種類。
+#[derive(Clone, Copy)]
+enum Measured {
+	Posture,
+	FaceDirection,
+	FaceRange,
+}
+
 #[derive(Debug)]
 struct PendingRuntimeStatus {
 	generation: u64,
@@ -253,7 +262,12 @@ struct CoreControlInner {
 	runtime_host: Mutex<Option<CoreRuntimeHost>>,
 	pending_runtime_status: ArcSwapOption<PendingRuntimeStatus>,
 	runtime_status_apply: AsyncMutex<()>,
+	/// 測っている途中の、表情の幅。
+	/// 測っている人の `id` と、集めた値。
+	face_measure: Mutex<(String, FaceMeasure)>,
 	runtime_generation: AtomicU64,
+	/// 動いている物が使っている、別の PC の待ち方。
+	lan: Mutex<Option<LanOutput>>,
 	#[cfg(test)]
 	fail_next_runtime_start: std::sync::atomic::AtomicBool,
 	events: broadcast::Sender<CoreEvent>,
@@ -308,7 +322,9 @@ impl CoreControlState {
 				runtime_host: Mutex::new(None),
 				pending_runtime_status: ArcSwapOption::empty(),
 				runtime_status_apply: AsyncMutex::new(()),
+				face_measure: Mutex::default(),
 				runtime_generation: AtomicU64::new(0),
+				lan: Mutex::default(),
 				#[cfg(test)]
 				fail_next_runtime_start: std::sync::atomic::AtomicBool::new(false),
 				events,
@@ -426,8 +442,12 @@ impl CoreControlState {
 			.find(|profile| profile.id == normalized.selected_profile_id)
 			.cloned();
 		let was_running = self.runtime_host_is_running();
-		let should_restart =
-			was_running && (normalized.selected_profile_id != current_active_profile_id || old_active_profile != new_active_profile);
+		// 合言葉は入力の設定の外にあるので、入力が同じでも替わる。
+		let lan_changed = self
+			.running_lan()
+			.is_some_and(|running| running != crate::runtime_host::load_lan_output());
+		let should_restart = was_running
+			&& (normalized.selected_profile_id != current_active_profile_id || old_active_profile != new_active_profile || lan_changed);
 		if should_restart {
 			// Validate output configuration while the previous runtime is still intact.
 			core_runtime_config_from_document(&normalized)?;
@@ -475,6 +495,8 @@ impl CoreControlState {
 		let status_callback = self.runtime_status_callback();
 		let host = match core_runtime_config_from_document(&document) {
 			Ok(config) => {
+				*self.inner.lan.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+					config.zenoh_output.as_ref().and_then(|z| z.lan.clone());
 				#[cfg(test)]
 				let fail_start = self.inner.fail_next_runtime_start.swap(false, Ordering::AcqRel);
 				#[cfg(not(test))]
@@ -534,6 +556,8 @@ impl CoreControlState {
 	pub async fn stop_runtime(&self) -> RuntimeStatus {
 		let _mutation = self.inner.mutation.lock().await;
 		let stop = self.stop_runtime_host().await;
+		// 止めた時は、続けて使うことがないので、カメラもすぐ放す。
+		let _ = tokio::task::spawn_blocking(un_motion_input_webcam_directshow::close_idle_cameras).await;
 		let status = {
 			let mut state = self.inner.state.write().await;
 			state.status.running = false;
@@ -549,7 +573,7 @@ impl CoreControlState {
 	async fn save_calibration_document_locked(
 		&self,
 		document: CoreProfileDocument,
-		face_model: bool,
+		measured: Measured,
 	) -> anyhow::Result<CoreProfileDocument> {
 		let active_id = document.selected_profile_id.clone();
 		let normalized = if let Some(store) = &self.inner.profile_store {
@@ -571,12 +595,14 @@ impl CoreControlState {
 					.get_or_insert_with(Default::default)
 					.modifier
 					.get_or_insert_with(Default::default);
-				if face_model {
-					modifier.face_pose_model = incoming.face_pose_model.clone();
-				} else {
-					modifier.neutral_calibration_enabled = incoming.neutral_calibration_enabled;
-					modifier.neutral_calibration_rotations = incoming.neutral_calibration_rotations.clone();
-					modifier.neutral_calibration_pose = incoming.neutral_calibration_pose.clone();
+				match measured {
+					Measured::FaceDirection => modifier.face_pose_model = incoming.face_pose_model.clone(),
+					Measured::FaceRange => modifier.face_range = incoming.face_range.clone(),
+					Measured::Posture => {
+						modifier.neutral_calibration_enabled = incoming.neutral_calibration_enabled;
+						modifier.neutral_calibration_rotations = incoming.neutral_calibration_rotations.clone();
+						modifier.neutral_calibration_pose = incoming.neutral_calibration_pose.clone();
+					}
 				}
 				Ok(())
 			})?;
@@ -627,7 +653,7 @@ impl CoreControlState {
 			modifier.neutral_calibration_pose = Some(pose.as_profile_value().to_string());
 			document
 		};
-		self.save_calibration_document_locked(document, false).await
+		self.save_calibration_document_locked(document, Measured::Posture).await
 	}
 
 	pub async fn clear_neutral_calibration(&self) -> anyhow::Result<CoreProfileDocument> {
@@ -660,7 +686,7 @@ impl CoreControlState {
 			modifier.neutral_calibration_pose = None;
 			document
 		};
-		self.save_calibration_document_locked(document, false).await
+		self.save_calibration_document_locked(document, Measured::Posture).await
 	}
 
 	pub async fn build_face_pose_model(&self, valid_sample_count: usize) -> anyhow::Result<CoreProfileDocument> {
@@ -703,12 +729,105 @@ impl CoreControlState {
 			});
 			document
 		};
-		self.save_calibration_document_locked(document, true).await
+		self.save_calibration_document_locked(document, Measured::FaceDirection).await
+	}
+
+	async fn ensure_calibration_target(&self, expected_profile_id: Option<&str>) -> anyhow::Result<()> {
+		let state = self.inner.state.read().await;
+		let active = &state.status.active_profile_id;
+		anyhow::ensure!(
+			expected_profile_id.is_none_or(|expected| active == expected),
+			"calibration_target_conflict: expected profile {}, active profile {active}",
+			expected_profile_id.unwrap_or_default()
+		);
+		Ok(())
+	}
+
+	/// `step` の顔がどれだけ続いているか。1 になったら測り終えている。続けて何度も聞く。
+	pub async fn measure_face_step(&self, step: &str, begin: bool, expected_profile_id: Option<&str>) -> anyhow::Result<f32> {
+		anyhow::ensure!(FACE_STEPS.contains(&step), "unknown face range step: {step}");
+		self.ensure_calibration_target(expected_profile_id).await?;
+		let handle = self.runtime_handle()?;
+		let samples = run_blocking_runtime_operation(move || handle.read_face_scores()).await?;
+		let profile = self.inner.state.read().await.status.active_profile_id.clone();
+		let mut measuring = self.inner.face_measure.lock().unwrap();
+		if measuring.0 != profile {
+			// 途中で切り替えた。前の人の値は混ぜない。
+			anyhow::ensure!(
+				begin && step == FACE_STEPS[0],
+				"the face range was being measured for another profile"
+			);
+			*measuring = (profile, FaceMeasure::default());
+		}
+		if begin {
+			// 前の顔の名残は使わない。
+			measuring.1.begin(step);
+			return Ok(0.);
+		}
+		Ok(measuring.1.add(step, samples))
+	}
+
+	/// 集めた値から、その人の幅を決めて使い始める。
+	pub async fn finish_face_range(&self, expected_profile_id: Option<&str>) -> anyhow::Result<CoreProfileDocument> {
+		let _mutation = self.inner.mutation.lock().await;
+		self.ensure_calibration_target(expected_profile_id).await?;
+		let profile = self.inner.state.read().await.status.active_profile_id.clone();
+		let channels = {
+			let mut measuring = self.inner.face_measure.lock().unwrap();
+			anyhow::ensure!(measuring.0 == profile, "the face range was not measured for this profile");
+			measuring.1.finish()?
+		};
+		let document = {
+			let state = self.inner.state.read().await;
+			let mut document = state.profile_document.clone();
+			let profile = document
+				.profiles
+				.iter_mut()
+				.find(|profile| profile.id == state.status.active_profile_id)
+				.context("active profile not found")?;
+			let runtime = profile.runtime_selection.get_or_insert_with(Default::default);
+			runtime.modifier.get_or_insert_with(Default::default).face_range =
+				Some(un_motion_profile_schema::profile_settings::ProfileFaceRangeSettings {
+					enabled: Some(true),
+					channels,
+				});
+			document
+		};
+		self.save_calibration_document_locked(document, Measured::FaceRange).await
 	}
 
 	pub async fn capture_unmotion_frame(&self) -> anyhow::Result<UNMotionFrame> {
 		let handle = self.runtime_handle()?;
 		run_blocking_runtime_operation(move || handle.capture_unmotion_frame()).await
+	}
+
+	/// いまの入力の動きを録り始める。`name` は、置き場所の中でのファイルの名前。
+	/// `as_sent` なら、姿勢の合わせ方などをかけた、送る通りの動きを録る。
+	pub async fn begin_recording(
+		&self,
+		name: &str,
+		as_sent: bool,
+		expected_profile_id: Option<&str>,
+	) -> anyhow::Result<std::path::PathBuf> {
+		let plain = !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+		anyhow::ensure!(plain, "invalid recording name");
+		self.ensure_calibration_target(expected_profile_id).await?;
+		let path = crate::runtime_host::recordings_dir().join(format!("{name}.unmotion"));
+		let (handle, target) = (self.runtime_handle()?, path.clone());
+		run_blocking_runtime_operation(move || handle.begin_recording(target, as_sent)).await?;
+		Ok(path)
+	}
+
+	/// 録り終える。もう終わっていれば `None`。
+	pub async fn end_recording(&self, expected_profile_id: Option<&str>) -> anyhow::Result<Option<std::path::PathBuf>> {
+		self.ensure_calibration_target(expected_profile_id).await?;
+		let handle = self.runtime_handle()?;
+		run_blocking_runtime_operation(move || handle.end_recording()).await
+	}
+
+	pub async fn read_figure(&self) -> anyhow::Result<Option<un_motion_runtime::Figure>> {
+		let handle = self.runtime_handle()?;
+		run_blocking_runtime_operation(move || handle.read_figure()).await
 	}
 
 	pub async fn capture_analysis_extras(
@@ -724,7 +843,7 @@ impl CoreControlState {
 	pub async fn set_active_profile(&self, profile_id: &str) -> anyhow::Result<RuntimeStatus> {
 		let _mutation = self.inner.mutation.lock().await;
 		// Idempotency: 既に同じ profile が active で runtime が running なら
-		// 何もせず現在の status を返す。これは Supervisor が `launch_capturer` の
+		// 何もせず現在の status を返す。これはアプリの窓が `launch_capturer` の
 		// healthz 後に unconditional で `PUT /api/profiles/active` を呼ぶ運用
 		// (auto_start_runtime と同一 profile を要求するケース) で
 		// 「auto_start 直後に runtime が一度 stop されて restart される」
@@ -813,6 +932,10 @@ impl CoreControlState {
 	fn runtime_handle(&self) -> anyhow::Result<CoreRuntimeHandle> {
 		let host = self.runtime_host_lock();
 		Ok(host.as_ref().context("runtime is not running")?.handle())
+	}
+
+	fn running_lan(&self) -> Option<LanOutput> {
+		self.inner.lan.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 	}
 
 	fn runtime_host_lock(&self) -> std::sync::MutexGuard<'_, Option<CoreRuntimeHost>> {
@@ -1282,7 +1405,10 @@ mod tests {
 			.unwrap()
 			.face_pose_model = Some(model.clone());
 		result.profiles[0].name = "Stale result name".into();
-		state.save_calibration_document_locked(result, true).await.unwrap();
+		state
+			.save_calibration_document_locked(result, Measured::FaceDirection)
+			.await
+			.unwrap();
 		expected.profiles[0]
 			.runtime_selection
 			.as_mut()
@@ -1292,6 +1418,29 @@ mod tests {
 			.unwrap()
 			.face_pose_model = Some(model);
 		assert_eq!(store.load().unwrap(), expected);
+		// 表情の幅も、ほかの設定を変えずに保存する。測り終えていなければ、何も変えない。
+		assert!(state.finish_face_range(None).await.is_err());
+		assert_eq!(store.load().unwrap(), expected);
+		for (step, smile) in [("rest", 0.1), ("smile", 0.6)] {
+			let mut measuring = state.inner.face_measure.lock().unwrap();
+			measuring.0 = "p1".into();
+			let measure = &mut measuring.1;
+			let start = std::time::Instant::now();
+			let at = |i: u64| start + std::time::Duration::from_millis(i * 20);
+			measure.begin(step);
+			let samples = (0..60).map(|i| (at(i), vec![smile, smile, 0., 0., 0., 0., 0., 0., 0.])).collect();
+			assert_eq!(measure.add(step, samples), 1.);
+		}
+		assert!(state.finish_face_range(Some("p2")).await.is_err());
+		state.inner.face_measure.lock().unwrap().0 = "p2".into();
+		assert!(state.finish_face_range(Some("p1")).await.is_err());
+		state.inner.face_measure.lock().unwrap().0 = "p1".into();
+		state.finish_face_range(Some("p1")).await.unwrap();
+		let mut saved = store.load().unwrap();
+		let modifier = saved.profiles[0].runtime_selection.as_mut().unwrap().modifier.as_mut().unwrap();
+		let range = modifier.face_range.take().unwrap();
+		assert_eq!((range.enabled, range.channels.len()), (Some(true), 2));
+		assert_eq!(saved, expected);
 		assert_eq!(state.status().await.active_profile_id, "p1");
 		assert!(!state.status().await.running);
 		drop(state);

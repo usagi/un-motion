@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 
 use anyhow::Context;
 use rosc::{OscMessage, OscPacket, OscType, encoder};
-use un_motion_frame::{Finger, HandMotion, HumanoidBone, MotionSignalValue, Quatf, TransformSample, UNMotionFrame, Vec3f};
+use un_motion_frame::{
+	Finger, HandMotion, HumanoidBone, HumanoidPose, LengthUnit, MotionSignalValue, Quatf, TransformSample, UNMotionFrame, Vec3f,
+};
 use un_motion_interfaces::OutputSink;
 
 pub const VMC_MAX_DATAGRAM_BYTES: usize = 1_200;
@@ -382,8 +384,8 @@ fn direct_humanoid_pose_packets(frame: &UNMotionFrame, chest_stabilization: Ches
 		return Vec::new();
 	};
 	let mut packets = Vec::with_capacity(1 + humanoid.bones.len() + hand_packet_capacity_hint_for_frame(frame));
-	if let Some(root) = &humanoid.root {
-		packets.push(root_transform_packet(root));
+	if let Some(root) = root_in_meters(frame, humanoid) {
+		packets.push(root_transform_packet(&root));
 	} else {
 		packets.push(root_pose_packet());
 	}
@@ -403,8 +405,7 @@ fn apply_direct_humanoid_pose(frame: &UNMotionFrame, pose: &mut VmcFramePose, ch
 		return;
 	};
 	pose.root = Some(
-		humanoid
-			.root
+		root_in_meters(frame, humanoid)
 			.as_ref()
 			.map(root_transform_to_vmc_pose)
 			.unwrap_or_else(default_root_pose),
@@ -480,7 +481,7 @@ fn hand_motion_transforms_for_side(side: BodySide, hand: &HandMotion) -> Vec<Vmc
 			let Some(name) = finger_bone_name(side, finger.finger, index) else {
 				continue;
 			};
-			out.push(finger_transform_to_vmc_pose(name, joint, rest_position_for_bone(name)));
+			out.push(transform_to_vmc_pose(name, joint, rest_position_for_bone(name)));
 		}
 	}
 	out
@@ -535,6 +536,15 @@ fn rest_position_map_ref() -> &'static HashMap<&'static str, [f32; 3]> {
 	REST_POSITION_MAP.get_or_init(|| HUMANOID_BONE_REST_POSES.iter().map(|rest| (rest.name, rest.position)).collect())
 }
 
+/// VMC の位置はメートル。肩幅を単位にした乗り出しは、受ける側の体の大きさが分からないので送らない。
+fn root_in_meters(frame: &UNMotionFrame, humanoid: &HumanoidPose) -> Option<TransformSample> {
+	let mut root = humanoid.root.clone()?;
+	if frame.header.length_unit == LengthUnit::ShoulderWidth {
+		root.translation = None;
+	}
+	Some(root)
+}
+
 fn root_transform_packet(transform: &TransformSample) -> OscPacket {
 	let position = transform.translation.map(vec3_to_array).unwrap_or([0.0, 0.0, 0.0]);
 	let rotation = transform.rotation.map(quat_to_array).unwrap_or(IDENTITY_QUAT);
@@ -565,16 +575,6 @@ fn transform_to_vmc_pose(name: impl Into<String>, transform: &TransformSample, f
 	VmcPoseTransform::new(name, position, rotation)
 }
 
-fn finger_transform_to_vmc_pose(name: impl Into<String>, transform: &TransformSample, fallback_position: [f32; 3]) -> VmcPoseTransform {
-	let mut pose = transform_to_vmc_pose(name, transform, fallback_position);
-	pose.rotation = unmotion_finger_rotation_to_vmc(pose.rotation);
-	pose
-}
-
-fn unmotion_finger_rotation_to_vmc(rotation: [f32; 4]) -> [f32; 4] {
-	normalize_quat([-rotation[0], -rotation[1], rotation[2], rotation[3]])
-}
-
 fn default_root_pose() -> VmcPoseTransform {
 	VmcPoseTransform::new("root", [0.0, 0.0, 0.0], IDENTITY_QUAT)
 }
@@ -589,6 +589,7 @@ fn quat_to_array(value: Quatf) -> [f32; 4] {
 
 fn humanoid_bone_name(bone: HumanoidBone) -> &'static str {
 	match bone {
+		HumanoidBone::Unknown => "",
 		HumanoidBone::Hips => "Hips",
 		HumanoidBone::Spine => "Spine",
 		HumanoidBone::Chest => "Chest",
@@ -2149,6 +2150,26 @@ const PERFECT_SYNC_BLENDSHAPES: &[&str] = &[
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_lean_in_shoulder_widths_is_not_read_as_meters() {
+		let mut frame = UNMotionFrame::new(1);
+		let humanoid = HumanoidPose {
+			root: Some(TransformSample {
+				translation: Some(Vec3f { x: 0.5, y: 0.0, z: 1.0 }),
+				rotation: None,
+				scale: None,
+				linear_velocity: None,
+				angular_velocity: None,
+			}),
+			bones: Vec::new(),
+		};
+		for (unit, sent) in [(LengthUnit::ShoulderWidth, [0.0, 0.0, 0.0]), (LengthUnit::Meter, [0.5, 0.0, 1.0])] {
+			frame.header.length_unit = unit;
+			let root = root_in_meters(&frame, &humanoid).unwrap();
+			assert_eq!(root_transform_to_vmc_pose(&root).position, sent);
+		}
+	}
 	use rosc::{OscBundle, OscTime, decoder};
 	use un_motion_frame::{
 		BodyMotion, BoneSample, ExpressionSample, FaceMotion, Finger, FingerPose, HandMotion, HumanoidBone, HumanoidPose, MotionSignal,
@@ -3853,7 +3874,7 @@ mod tests {
 	}
 
 	#[test]
-	fn typed_finger_spread_is_converted_to_vmc_coordinate_space() {
+	fn typed_fingers_reach_vmc_in_the_axes_of_the_body() {
 		let mut frame = UNMotionFrame::new(38);
 		frame.right_hand = Some(HandMotion {
 			tracking_state: TrackingState::Valid,
@@ -3876,8 +3897,8 @@ mod tests {
 			panic!("RightIndexProximal rotation y should be float");
 		};
 		assert!(
-			y < -0.20,
-			"UNMotion +Y spread must be encoded as VMC -Y before VMC receive conversion: {y}"
+			(y - 0.25).abs() < 1e-4,
+			"fingers share the axes of the body, which are those of VMC: {y}"
 		);
 	}
 

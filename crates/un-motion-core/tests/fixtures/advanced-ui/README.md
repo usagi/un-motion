@@ -1,4 +1,4 @@
-# Ordinary Supervisor advanced-setting persistence fixtures
+# Ordinary window advanced-setting persistence fixtures
 
 These two files are unchanged copies from the isolated normal-UI run
 `un-virtual-avatar-connect/target/motion-profile-native/runs/20261022T040246064427/config/profiles/`:

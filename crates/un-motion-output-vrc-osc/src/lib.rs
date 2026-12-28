@@ -503,7 +503,7 @@ fn base_bool_value_for_parameter(_parameter: &str, value: f32) -> bool {
 }
 
 fn sample_state_is_usable(state: SampleState) -> bool {
-	matches!(state, SampleState::Valid | SampleState::Held | SampleState::Decayed)
+	state != SampleState::Missing
 }
 
 fn map_expression_name(name: &str, value: f32, options: &VrcOscOutputOptions) -> Option<(String, f32)> {
@@ -1011,6 +1011,19 @@ mod tests {
 				.iter()
 				.all(|packet| try_bool_packet_value(packet) != Some(("/avatar/parameters/FT/v2/JawOpen1", true)))
 		);
+	}
+
+	#[test]
+	fn an_inferred_gaze_still_moves_the_eyes_but_a_missing_one_does_not() {
+		for (state, sent) in [(SampleState::Inferred, true), (SampleState::Missing, false)] {
+			let mut frame = UNMotionFrame::new(1);
+			frame.signals.push(MotionSignal {
+				state,
+				..scalar("eye.left.yaw", 0.0)
+			});
+			let parameters = vrc_osc_parameters_for_frame(&frame, &VrcOscOutputOptions::default());
+			assert_eq!(parameters.iter().any(|p| p.name.ends_with("v2/EyeLeftX")), sent, "{state:?}");
+		}
 	}
 
 	#[test]

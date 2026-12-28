@@ -1,87 +1,37 @@
-use std::ffi::c_void;
-use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
-use std::sync::Arc;
+//! MediaPipe の全身モデル(holistic_landmarker)を、Rust だけで動かす。
+//!
+//! モデルはプログラムに入っている。ほかの DLL もファイルも要らない。
+mod bundle;
+mod holistic;
+mod kernel;
+mod net;
+mod pacer;
+mod tflite;
 
-use anyhow::Context;
-use libloading::Library;
+pub use kernel::Level;
+pub use pacer::LiveInferencePacer;
+
+use un_motion_interfaces::{ImageFrame, PixelFormat};
 
 pub const POSE_LANDMARK_COUNT: usize = 33;
 pub const HAND_LANDMARK_COUNT: usize = 21;
 pub const FACE_LANDMARK_COUNT: usize = 478;
-pub const MAX_FACE_BLENDSHAPES: usize = 64;
-pub const BLENDSHAPE_NAME_BYTES: usize = 64;
+pub const MAX_FACE_BLENDSHAPES: usize = BLENDSHAPE_NAMES.len();
 pub const MAX_HANDS: usize = 2;
-pub const MAX_GESTURES: usize = 2;
-pub const MAX_GESTURE_CATEGORIES: usize = 8;
-pub const GESTURE_NAME_BYTES: usize = 64;
-pub const RUNNING_MODE_IMAGE: u32 = 0;
-pub const RUNNING_MODE_VIDEO: u32 = 1;
-pub const RUNNING_MODE_LIVE_STREAM: u32 = 2;
-pub const DELEGATE_CPU: u8 = 0;
-pub const DELEGATE_XNNPACK: u8 = 1;
-pub const DELEGATE_GPU: u8 = 2;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NativeMediaPipeOptions {
-	pub abi_size: u32,
-	pub running_mode: u32,
-	pub enable_pose: u8,
-	pub enable_hands: u8,
-	pub enable_face: u8,
-	pub enable_gestures: u8,
-	pub enable_holistic: u8,
-	pub output_pose_segmentation: u8,
-	pub delegate: u8,
-	pub delegate_num_threads: u32,
-	pub holistic_flow_limiter_enabled: u8,
-	pub holistic_flow_limiter_max_in_flight: u32,
-	pub holistic_flow_limiter_max_in_queue: u32,
-}
+#[rustfmt::skip]
+const BLENDSHAPE_NAMES: [&str; 52] = [
+	"_neutral", "browDownLeft", "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight", "cheekPuff",
+	"cheekSquintLeft", "cheekSquintRight", "eyeBlinkLeft", "eyeBlinkRight", "eyeLookDownLeft", "eyeLookDownRight",
+	"eyeLookInLeft", "eyeLookInRight", "eyeLookOutLeft", "eyeLookOutRight", "eyeLookUpLeft", "eyeLookUpRight",
+	"eyeSquintLeft", "eyeSquintRight", "eyeWideLeft", "eyeWideRight", "jawForward", "jawLeft", "jawOpen", "jawRight",
+	"mouthClose", "mouthDimpleLeft", "mouthDimpleRight", "mouthFrownLeft", "mouthFrownRight", "mouthFunnel", "mouthLeft",
+	"mouthLowerDownLeft", "mouthLowerDownRight", "mouthPressLeft", "mouthPressRight", "mouthPucker", "mouthRight",
+	"mouthRollLower", "mouthRollUpper", "mouthShrugLower", "mouthShrugUpper", "mouthSmileLeft", "mouthSmileRight",
+	"mouthStretchLeft", "mouthStretchRight", "mouthUpperUpLeft", "mouthUpperUpRight", "noseSneerLeft", "noseSneerRight",
+];
 
-impl NativeMediaPipeOptions {
-	pub fn desktop_live_stream() -> Self {
-		Self {
-			running_mode: RUNNING_MODE_LIVE_STREAM,
-			..Self::desktop_video()
-		}
-	}
-
-	pub fn desktop_video() -> Self {
-		Self {
-			abi_size: std::mem::size_of::<Self>() as u32,
-			running_mode: RUNNING_MODE_VIDEO,
-			enable_pose: 1,
-			enable_hands: 1,
-			enable_face: 1,
-			enable_gestures: 0,
-			enable_holistic: 0,
-			output_pose_segmentation: 0,
-			delegate: DELEGATE_XNNPACK,
-			delegate_num_threads: 2,
-			holistic_flow_limiter_enabled: 1,
-			holistic_flow_limiter_max_in_flight: 1,
-			holistic_flow_limiter_max_in_queue: 1,
-		}
-	}
-
-	pub fn image_all() -> Self {
-		Self {
-			running_mode: RUNNING_MODE_IMAGE,
-			enable_gestures: 1,
-			..Self::desktop_video()
-		}
-	}
-}
-
-impl Default for NativeMediaPipeOptions {
-	fn default() -> Self {
-		Self::desktop_video()
-	}
-}
-
-#[repr(C)]
+/// x と y は画像の幅と高さを 1 とした位置。`world` の付く物は、腰の真ん中からのメートル。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NativeLandmark {
 	pub x: f32,
@@ -91,7 +41,6 @@ pub struct NativeLandmark {
 	pub presence: f32,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativePose {
 	pub landmarks: [NativeLandmark; POSE_LANDMARK_COUNT],
@@ -99,10 +48,6 @@ pub struct NativePose {
 	pub landmark_count: u32,
 	pub world_landmark_count: u32,
 	pub confidence: f32,
-	pub segmentation_mask_present: u8,
-	pub segmentation_mask_width: u32,
-	pub segmentation_mask_height: u32,
-	pub segmentation_mask_mean: f32,
 }
 
 impl Default for NativePose {
@@ -113,15 +58,10 @@ impl Default for NativePose {
 			landmark_count: 0,
 			world_landmark_count: 0,
 			confidence: 0.0,
-			segmentation_mask_present: 0,
-			segmentation_mask_width: 0,
-			segmentation_mask_height: 0,
-			segmentation_mask_mean: 0.0,
 		}
 	}
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeHand {
 	pub landmarks: [NativeLandmark; HAND_LANDMARK_COUNT],
@@ -129,6 +69,7 @@ pub struct NativeHand {
 	pub landmark_count: u32,
 	pub world_landmark_count: u32,
 	pub handedness_score: f32,
+	/// 0 は左、1 は右、255 は不明。
 	pub handedness_is_right: u8,
 	pub confidence: f32,
 }
@@ -147,38 +88,23 @@ impl Default for NativeHand {
 	}
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NativeHands {
 	pub hands: [NativeHand; MAX_HANDS],
 	pub hand_count: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NativeFaceBlendshape {
-	pub name: [u8; BLENDSHAPE_NAME_BYTES],
+	pub name: &'static str,
 	pub score: f32,
 }
 
-impl Default for NativeFaceBlendshape {
-	fn default() -> Self {
-		Self {
-			name: [0; BLENDSHAPE_NAME_BYTES],
-			score: 0.0,
-		}
-	}
-}
-
-#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeFace {
 	pub landmarks: [NativeLandmark; FACE_LANDMARK_COUNT],
 	pub landmark_count: u32,
 	pub confidence: f32,
-	pub matrix: [f32; 16],
-	pub matrix_rows: u32,
-	pub matrix_cols: u32,
 	pub blendshapes: [NativeFaceBlendshape; MAX_FACE_BLENDSHAPES],
 	pub blendshape_count: u32,
 }
@@ -189,615 +115,183 @@ impl Default for NativeFace {
 			landmarks: [NativeLandmark::default(); FACE_LANDMARK_COUNT],
 			landmark_count: 0,
 			confidence: 0.0,
-			matrix: [0.0; 16],
-			matrix_rows: 0,
-			matrix_cols: 0,
 			blendshapes: [NativeFaceBlendshape::default(); MAX_FACE_BLENDSHAPES],
 			blendshape_count: 0,
 		}
 	}
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NativeGestureCategory {
-	pub name: [u8; GESTURE_NAME_BYTES],
-	pub score: f32,
-}
-
-impl Default for NativeGestureCategory {
-	fn default() -> Self {
-		Self {
-			name: [0; GESTURE_NAME_BYTES],
-			score: 0.0,
-		}
-	}
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NativeGesture {
-	pub categories: [NativeGestureCategory; MAX_GESTURE_CATEGORIES],
-	pub category_count: u32,
-	pub handedness_is_right: u8,
-	pub handedness_score: f32,
-}
-
-impl Default for NativeGesture {
-	fn default() -> Self {
-		Self {
-			categories: [NativeGestureCategory::default(); MAX_GESTURE_CATEGORIES],
-			category_count: 0,
-			handedness_is_right: 255,
-			handedness_score: 0.0,
-		}
-	}
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct NativeGestures {
-	pub gestures: [NativeGesture; MAX_GESTURES],
-	pub gesture_count: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct NativeHolistic {
-	pub pose: NativePose,
-	pub left_hand: NativeHand,
-	pub right_hand: NativeHand,
-	pub face: NativeFace,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct RgbImageRef<'a> {
-	pub bytes: &'a [u8],
-	pub width: u32,
-	pub height: u32,
-	pub stride: u32,
-}
-
-fn validate_rgb_image(image: RgbImageRef<'_>) -> anyhow::Result<()> {
-	if image.bytes.is_empty() || image.width == 0 || image.height == 0 || image.stride == 0 {
-		anyhow::bail!("RGB image must have non-empty bytes and non-zero dimensions");
-	}
-	let minimum_stride = image.width.checked_mul(3).context("RGB image width overflows row size")?;
-	if image.stride < minimum_stride {
-		anyhow::bail!("RGB image stride is shorter than width * 3");
-	}
-	let minimum_len = (image.stride as usize)
-		.checked_mul(image.height as usize)
-		.context("RGB image stride * height overflows buffer size")?;
-	if image.bytes.len() < minimum_len {
-		anyhow::bail!("RGB image buffer is shorter than stride * height");
-	}
-	Ok(())
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NativeMediaPipeOutput {
-	pub return_code: i32,
-	pub result_timestamp_ms: Option<i64>,
 	pub pose: NativePose,
 	pub hands: NativeHands,
 	pub face: NativeFace,
-	pub gestures: NativeGestures,
-	pub holistic: NativeHolistic,
 }
 
-#[rustfmt::skip]
-type CreateFn = unsafe extern "C" fn() -> *mut c_void;
-#[rustfmt::skip]
-type CreateWithOptionsFn = unsafe extern "C" fn(*const NativeMediaPipeOptions) -> *mut c_void;
-#[rustfmt::skip]
-type DestroyFn = unsafe extern "C" fn(*mut c_void);
-#[rustfmt::skip]
-type ProcessPoseFn = unsafe extern "C" fn(*mut c_void, *const u8, u32, u32, u32, *mut NativePose) -> i32;
-#[rustfmt::skip]
-type ProcessPoseHandsFn = unsafe extern "C" fn(*mut c_void, *const u8, u32, u32, u32, *mut NativePose, *mut NativeHands) -> i32;
-#[rustfmt::skip]
-type ProcessFullFn = unsafe extern "C" fn(*mut c_void, *const u8, u32, u32, u32, *mut NativePose, *mut NativeHands, *mut NativeFace) -> i32;
-#[rustfmt::skip]
-type ProcessEverythingFn = unsafe extern "C" fn(*mut c_void, *const u8, u32, u32, u32, *mut NativePose, *mut NativeHands, *mut NativeFace, *mut NativeGestures, *mut NativeHolistic) -> i32;
-#[rustfmt::skip]
-type ProcessEverythingAtFn = unsafe extern "C" fn(*mut c_void, *const u8, u32, u32, u32, i64, *mut NativePose, *mut NativeHands, *mut NativeFace, *mut NativeGestures, *mut NativeHolistic) -> i32;
-#[rustfmt::skip]
-type PollLatestAtFn = unsafe extern "C" fn(*mut c_void, i64, *mut NativePose, *mut NativeHands, *mut NativeFace, *mut NativeGestures, *mut NativeHolistic) -> i32;
-#[rustfmt::skip]
-type PollLatestTimestampAtFn = unsafe extern "C" fn(*mut c_void, i64, *mut NativePose, *mut NativeHands, *mut NativeFace, *mut NativeGestures, *mut NativeHolistic, *mut i64) -> i32;
-#[rustfmt::skip]
-type LiveStreamStatsFn = unsafe extern "C" fn(*mut c_void, *mut NativeLiveStreamStats) -> i32;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NativeLiveStreamStats {
-	pub pose_submit_count: u64,
-	pub hands_submit_count: u64,
-	pub face_submit_count: u64,
-	pub gestures_submit_count: u64,
-	pub holistic_submit_count: u64,
-	pub pose_submit_error_count: u64,
-	pub hands_submit_error_count: u64,
-	pub face_submit_error_count: u64,
-	pub gestures_submit_error_count: u64,
-	pub holistic_submit_error_count: u64,
-	pub pose_callback_count: u64,
-	pub hands_callback_count: u64,
-	pub face_callback_count: u64,
-	pub gestures_callback_count: u64,
-	pub holistic_callback_count: u64,
-	pub latest_pose_timestamp_ms: i64,
-	pub latest_hands_timestamp_ms: i64,
-	pub latest_face_timestamp_ms: i64,
-	pub latest_gestures_timestamp_ms: i64,
-	pub latest_holistic_timestamp_ms: i64,
+/// 体のほかに読む所。体は、顔と手を探す手がかりになるので、いつも読む。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parts {
+	pub face: bool,
+	pub hands: bool,
 }
 
-struct NativeMediaPipeApi {
-	_library: Library,
-	create: CreateFn,
-	create_with_options: Option<CreateWithOptionsFn>,
-	destroy: DestroyFn,
-	process_pose: Option<ProcessPoseFn>,
-	process_pose_hands: Option<ProcessPoseHandsFn>,
-	process_full: Option<ProcessFullFn>,
-	process_everything: Option<ProcessEverythingFn>,
-	process_everything_at: Option<ProcessEverythingAtFn>,
-	poll_latest_at: Option<PollLatestAtFn>,
-	poll_latest_timestamp_at: Option<PollLatestTimestampAtFn>,
-	live_stream_stats: Option<LiveStreamStatsFn>,
+/// 計算の仕方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Effort {
+	/// 顔と両手を同時に計算する。速いが、CPU を3つまで使う。結果は変わらない。
+	pub together: bool,
+	/// 手のまわりの絵が変わらない間は、前の答えを使う。
+	pub reuse_still_hands: bool,
 }
 
-pub struct NativeMediaPipeRuntime {
-	api: Arc<NativeMediaPipeApi>,
-	handle: NonNull<c_void>,
-	options: NativeMediaPipeOptions,
-	last_timestamp_ms: i64,
-	last_live_stream_output_timestamp_ms: i64,
+impl Effort {
+	/// 毎回すべてを、同時に計算する。
+	pub const FULL: Self = Self {
+		together: true,
+		reuse_still_hands: false,
+	};
 }
 
-unsafe impl Send for NativeMediaPipeRuntime {}
+/// 1枚の画像を、体、顔と両手の順に読む。
+pub struct NativeMediaPipeImageEngine {
+	body: BodyStage,
+	details: DetailStage,
+}
 
-impl NativeMediaPipeRuntime {
-	pub fn open_default() -> anyhow::Result<Self> {
-		Self::open_default_with_options(NativeMediaPipeOptions::default())
+/// 前半。体を読む。
+pub struct BodyStage {
+	body: holistic::Body,
+	last_us: i64,
+}
+
+/// 前半の結果。後半へそのまま渡す。
+pub struct FoundBody(Option<holistic::BodyOut>);
+
+/// 後半。顔と両手を読む。
+pub struct DetailStage(holistic::Details);
+
+impl NativeMediaPipeImageEngine {
+	pub fn new(parts: Parts, effort: Effort) -> Self {
+		Self::with_level(parts, effort, Level::usable()[0])
 	}
 
-	pub fn open_default_with_options(options: NativeMediaPipeOptions) -> anyhow::Result<Self> {
-		if let Some(path) = std::env::var_os("UN_MOTION_MEDIAPIPE_DLL").map(PathBuf::from) {
-			return Self::open_with_options(path, options);
+	fn with_level(parts: Parts, effort: Effort, level: Level) -> Self {
+		Self {
+			body: BodyStage {
+				body: holistic::Body::new(level),
+				last_us: -1,
+			},
+			details: DetailStage(holistic::Details::new(parts, effort, level)),
 		}
+	}
 
-		for candidate in default_dll_candidates() {
-			if candidate.exists() {
-				return Self::open_with_options(candidate, options);
+	/// 前半と後半を、別のスレッドで動かせるように分ける。後半は前の画像の体を待たないので、
+	/// 次の画像の前半と重ねてよい。結果は変わらない。
+	pub fn into_stages(self) -> (BodyStage, DetailStage) {
+		(self.body, self.details)
+	}
+
+	/// 前の画像の続きとして読む。
+	pub fn process_rgb_frame(&mut self, frame: &ImageFrame) -> anyhow::Result<Box<NativeMediaPipeOutput>> {
+		let body = self.body.read(frame)?;
+		self.details.read(frame, body)
+	}
+}
+
+fn rgb(frame: &ImageFrame) -> anyhow::Result<holistic::Image<'_>> {
+	if frame.pixel_format != PixelFormat::Rgb8 {
+		anyhow::bail!("MediaPipe Native requires an Rgb8 ImageFrame");
+	}
+	let (w, h, stride) = (frame.width as usize, frame.height as usize, frame.stride_bytes as usize);
+	if w == 0 || h == 0 || stride < w * 3 {
+		anyhow::bail!("ImageFrame must have non-zero dimensions and a stride of at least width * 3");
+	}
+	if frame.data.len() / stride < h {
+		anyhow::bail!("ImageFrame data is shorter than stride * height");
+	}
+	Ok(holistic::Image {
+		rgb: &frame.data,
+		w,
+		h,
+		stride,
+	})
+}
+
+impl BodyStage {
+	/// 前の画像の続きとして読む。
+	pub fn read(&mut self, frame: &ImageFrame) -> anyhow::Result<FoundBody> {
+		let image = rgb(frame)?;
+		// なめらかにする計算は、時刻が進むことを前提にする。
+		let us = i64::try_from(frame.metadata.capture_timestamp_ns / 1000)?.max(self.last_us + 1);
+		self.last_us = us;
+		Ok(FoundBody(self.body.run(image, us)))
+	}
+}
+
+impl DetailStage {
+	/// `body` は、同じ画像を前半で読んだ結果。画像は前半と同じ順で渡す。
+	pub fn read(&mut self, frame: &ImageFrame, body: FoundBody) -> anyhow::Result<Box<NativeMediaPipeOutput>> {
+		let image = rgb(frame)?;
+		let found = self.0.run(image, body.0.as_ref());
+		let (w, h) = (image.w, image.h);
+		let (w, h) = (w as f32, h as f32);
+		let on_image = |p: &holistic::P3| point([p[0] / w, p[1] / h, p[2] / w]);
+		let mut out = Box::<NativeMediaPipeOutput>::default();
+		if let Some(b) = &body.0 {
+			let pose = &mut out.pose;
+			for i in 0..POSE_LANDMARK_COUNT {
+				let (visibility, presence) = (b.sure[i], b.seen[i]);
+				pose.landmarks[i] = NativeLandmark {
+					visibility,
+					presence,
+					..on_image(&b.p[i])
+				};
+				pose.world_landmarks[i] = NativeLandmark {
+					visibility,
+					presence,
+					..point(b.world[i])
+				};
+				pose.confidence += visibility.max(presence) / POSE_LANDMARK_COUNT as f32;
 			}
+			pose.landmark_count = POSE_LANDMARK_COUNT as u32;
+			pose.world_landmark_count = POSE_LANDMARK_COUNT as u32;
 		}
-
-		anyhow::bail!("MediaPipe C++ backend DLL not found; set UN_MOTION_MEDIAPIPE_DLL or place native/mediapipe/un-motion-mediapipe.dll")
-	}
-
-	pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-		Self::open_with_options(path, NativeMediaPipeOptions::default())
-	}
-
-	pub fn open_with_options(path: impl AsRef<Path>, options: NativeMediaPipeOptions) -> anyhow::Result<Self> {
-		let library = unsafe { Library::new(path.as_ref()) }
-			.with_context(|| format!("failed to load MediaPipe C++ backend DLL: {}", path.as_ref().display()))?;
-		let create = unsafe { *library.get::<CreateFn>(b"un_motion_mediapipe_create\0")? };
-		let create_with_options = unsafe {
-			library
-				.get::<CreateWithOptionsFn>(b"un_motion_mediapipe_create_with_options\0")
-				.ok()
-				.map(|symbol| *symbol)
-		};
-		let destroy = unsafe { *library.get::<DestroyFn>(b"un_motion_mediapipe_destroy\0")? };
-		let process_pose = unsafe {
-			library
-				.get::<ProcessPoseFn>(b"un_motion_mediapipe_process_rgb\0")
-				.ok()
-				.map(|symbol| *symbol)
-		};
-		let process_pose_hands = unsafe {
-			library
-				.get::<ProcessPoseHandsFn>(b"un_motion_mediapipe_process_rgb_pose_and_hands\0")
-				.ok()
-				.map(|symbol| *symbol)
-		};
-		let process_full = unsafe {
-			library
-				.get::<ProcessFullFn>(b"un_motion_mediapipe_process_rgb_full\0")
-				.ok()
-				.map(|symbol| *symbol)
-		};
-		let process_everything = unsafe {
-			library
-				.get::<ProcessEverythingFn>(b"un_motion_mediapipe_process_rgb_everything\0")
-				.ok()
-				.map(|symbol| *symbol)
-		};
-		let process_everything_at = unsafe {
-			library
-				.get::<ProcessEverythingAtFn>(b"un_motion_mediapipe_process_rgb_everything_at\0")
-				.ok()
-				.map(|symbol| *symbol)
-		};
-		let poll_latest_at = unsafe {
-			library
-				.get::<PollLatestAtFn>(b"un_motion_mediapipe_poll_latest_at\0")
-				.ok()
-				.map(|symbol| *symbol)
-		};
-		let poll_latest_timestamp_at = unsafe {
-			library
-				.get::<PollLatestTimestampAtFn>(b"un_motion_mediapipe_poll_latest_timestamp_at\0")
-				.ok()
-				.map(|symbol| *symbol)
-		};
-		let live_stream_stats = unsafe {
-			library
-				.get::<LiveStreamStatsFn>(b"un_motion_mediapipe_live_stream_stats\0")
-				.ok()
-				.map(|symbol| *symbol)
-		};
-		if process_pose.is_none() && process_pose_hands.is_none() && process_full.is_none() && process_everything.is_none() {
-			anyhow::bail!("MediaPipe C++ backend DLL exposes no supported un_motion_mediapipe_process_rgb* symbol");
-		}
-		let api = Arc::new(NativeMediaPipeApi {
-			_library: library,
-			create,
-			create_with_options,
-			destroy,
-			process_pose,
-			process_pose_hands,
-			process_full,
-			process_everything,
-			process_everything_at,
-			poll_latest_at,
-			poll_latest_timestamp_at,
-			live_stream_stats,
-		});
-		let raw = unsafe {
-			if let Some(create_with_options) = api.create_with_options {
-				create_with_options(&options)
-			} else {
-				(api.create)()
-			}
-		};
-		let handle = NonNull::new(raw).context("MediaPipe C++ backend returned a null context")?;
-		Ok(Self {
-			api,
-			handle,
-			options,
-			last_timestamp_ms: -1,
-			last_live_stream_output_timestamp_ms: -1,
-		})
-	}
-
-	pub fn process_rgb(&mut self, image: RgbImageRef<'_>) -> anyhow::Result<NativeMediaPipeOutput> {
-		self.process_rgb_boxed(image).map(|output| *output)
-	}
-
-	pub fn process_rgb_at(&mut self, image: RgbImageRef<'_>, timestamp_ms: i64) -> anyhow::Result<NativeMediaPipeOutput> {
-		self.process_rgb_at_boxed(image, timestamp_ms).map(|output| *output)
-	}
-
-	pub fn process_rgb_everything(&mut self, image: RgbImageRef<'_>) -> anyhow::Result<NativeMediaPipeOutput> {
-		self.process_rgb_everything_boxed(image).map(|output| *output)
-	}
-
-	pub fn process_rgb_everything_at(&mut self, image: RgbImageRef<'_>, timestamp_ms: i64) -> anyhow::Result<NativeMediaPipeOutput> {
-		self.process_rgb_everything_at_boxed(image, timestamp_ms).map(|output| *output)
-	}
-
-	pub fn poll_latest(&mut self, include_gestures: bool) -> anyhow::Result<NativeMediaPipeOutput> {
-		self.poll_latest_boxed(include_gestures).map(|output| *output)
-	}
-
-	pub fn process_rgb_boxed(&mut self, image: RgbImageRef<'_>) -> anyhow::Result<Box<NativeMediaPipeOutput>> {
-		self.process_rgb_with_options_boxed(image, false)
-	}
-
-	pub fn process_rgb_at_boxed(&mut self, image: RgbImageRef<'_>, timestamp_ms: i64) -> anyhow::Result<Box<NativeMediaPipeOutput>> {
-		self.process_rgb_at_with_options_boxed(image, timestamp_ms, false)
-	}
-
-	pub fn process_rgb_everything_boxed(&mut self, image: RgbImageRef<'_>) -> anyhow::Result<Box<NativeMediaPipeOutput>> {
-		self.process_rgb_with_options_boxed(image, true)
-	}
-
-	pub fn process_rgb_everything_at_boxed(
-		&mut self,
-		image: RgbImageRef<'_>,
-		timestamp_ms: i64,
-	) -> anyhow::Result<Box<NativeMediaPipeOutput>> {
-		self.process_rgb_at_with_options_boxed(image, timestamp_ms, true)
-	}
-
-	pub fn poll_latest_boxed(&mut self, include_gestures: bool) -> anyhow::Result<Box<NativeMediaPipeOutput>> {
-		let mut output = Box::new(NativeMediaPipeOutput::default());
-		let min_result_timestamp_ms = self.last_live_stream_output_timestamp_ms.saturating_add(1);
-		let (return_code, result_timestamp_ms) = self.poll_latest_at(
-			min_result_timestamp_ms,
-			include_gestures,
-			0,
-			&mut output.pose,
-			&mut output.hands,
-			&mut output.face,
-			&mut output.gestures,
-			&mut output.holistic,
-		)?;
-		if return_code != 30
-			&& let Some(latest_timestamp_ms) = result_timestamp_ms
-		{
-			self.last_live_stream_output_timestamp_ms = latest_timestamp_ms;
-		}
-		output.return_code = return_code;
-		output.result_timestamp_ms = result_timestamp_ms;
-		Ok(output)
-	}
-
-	pub fn live_stream_stats(&mut self) -> Option<NativeLiveStreamStats> {
-		let live_stream_stats = self.api.live_stream_stats?;
-		let mut stats = NativeLiveStreamStats::default();
-		let return_code = unsafe { live_stream_stats(self.handle.as_ptr(), &mut stats) };
-		(return_code == 0).then_some(stats)
-	}
-
-	fn process_rgb_with_options_boxed(
-		&mut self,
-		image: RgbImageRef<'_>,
-		include_gestures: bool,
-	) -> anyhow::Result<Box<NativeMediaPipeOutput>> {
-		self.process_rgb_at_with_options_boxed(image, 0, include_gestures)
-	}
-
-	fn process_rgb_at_with_options_boxed(
-		&mut self,
-		image: RgbImageRef<'_>,
-		mut timestamp_ms: i64,
-		include_gestures: bool,
-	) -> anyhow::Result<Box<NativeMediaPipeOutput>> {
-		validate_rgb_image(image)?;
-		if timestamp_ms <= self.last_timestamp_ms {
-			timestamp_ms = self.last_timestamp_ms.saturating_add(1);
-		}
-		self.last_timestamp_ms = timestamp_ms;
-
-		let mut output = Box::new(NativeMediaPipeOutput::default());
-		let using_holistic = self.options.enable_holistic != 0;
-		let pose_ptr = if self.options.enable_pose != 0 && !using_holistic {
-			&mut output.pose
-		} else {
-			std::ptr::null_mut()
-		};
-		let hands_ptr = if self.options.enable_hands != 0 && !using_holistic {
-			&mut output.hands
-		} else {
-			std::ptr::null_mut()
-		};
-		let face_ptr = if self.options.enable_face != 0 && !using_holistic {
-			&mut output.face
-		} else {
-			std::ptr::null_mut()
-		};
-		let gestures_ptr = if include_gestures && self.options.enable_gestures != 0 {
-			&mut output.gestures
-		} else {
-			std::ptr::null_mut()
-		};
-		let holistic_ptr = if self.options.enable_holistic != 0 {
-			&mut output.holistic
-		} else {
-			std::ptr::null_mut()
-		};
-		let return_code = unsafe {
-			if let Some(process_everything_at) = self.api.process_everything_at {
-				process_everything_at(
-					self.handle.as_ptr(),
-					image.bytes.as_ptr(),
-					image.width,
-					image.height,
-					image.stride,
-					timestamp_ms,
-					pose_ptr,
-					hands_ptr,
-					face_ptr,
-					gestures_ptr,
-					holistic_ptr,
-				)
-			} else if self.options.enable_holistic != 0 {
-				anyhow::bail!("MediaPipe C++ backend DLL does not expose holistic-capable process symbol")
-			} else if include_gestures {
-				if let Some(process_everything) = self.api.process_everything {
-					process_everything(
-						self.handle.as_ptr(),
-						image.bytes.as_ptr(),
-						image.width,
-						image.height,
-						image.stride,
-						pose_ptr,
-						hands_ptr,
-						face_ptr,
-						gestures_ptr,
-						holistic_ptr,
-					)
-				} else {
-					self.api.process_full.context("missing full process symbol")?(
-						self.handle.as_ptr(),
-						image.bytes.as_ptr(),
-						image.width,
-						image.height,
-						image.stride,
-						pose_ptr,
-						hands_ptr,
-						face_ptr,
-					)
-				}
-			} else if let Some(process_full) = self.api.process_full {
-				process_full(
-					self.handle.as_ptr(),
-					image.bytes.as_ptr(),
-					image.width,
-					image.height,
-					image.stride,
-					pose_ptr,
-					hands_ptr,
-					face_ptr,
-				)
-			} else if let Some(process_everything) = self.api.process_everything {
-				process_everything(
-					self.handle.as_ptr(),
-					image.bytes.as_ptr(),
-					image.width,
-					image.height,
-					image.stride,
-					pose_ptr,
-					hands_ptr,
-					face_ptr,
-					std::ptr::null_mut(),
-					holistic_ptr,
-				)
-			} else if let Some(process_pose_hands) = self.api.process_pose_hands {
-				process_pose_hands(
-					self.handle.as_ptr(),
-					image.bytes.as_ptr(),
-					image.width,
-					image.height,
-					image.stride,
-					pose_ptr,
-					hands_ptr,
-				)
-			} else {
-				self.api.process_pose.context("missing pose process symbol")?(
-					self.handle.as_ptr(),
-					image.bytes.as_ptr(),
-					image.width,
-					image.height,
-					image.stride,
-					pose_ptr,
-				)
-			}
-		};
-
-		output.return_code = return_code;
-		Ok(output)
-	}
-
-	#[allow(clippy::too_many_arguments)]
-	fn poll_latest_at(
-		&mut self,
-		timestamp_ms: i64,
-		include_gestures: bool,
-		submit_return_code: i32,
-		pose: &mut NativePose,
-		hands: &mut NativeHands,
-		face: &mut NativeFace,
-		gestures: &mut NativeGestures,
-		holistic: &mut NativeHolistic,
-	) -> anyhow::Result<(i32, Option<i64>)> {
-		if submit_return_code != 0 {
-			return Ok((submit_return_code, None));
-		}
-		let using_holistic = self.options.enable_holistic != 0;
-		let pose_ptr = if self.options.enable_pose != 0 && !using_holistic {
-			pose
-		} else {
-			std::ptr::null_mut()
-		};
-		let hands_ptr = if self.options.enable_hands != 0 && !using_holistic {
-			hands
-		} else {
-			std::ptr::null_mut()
-		};
-		let face_ptr = if self.options.enable_face != 0 && !using_holistic {
-			face
-		} else {
-			std::ptr::null_mut()
-		};
-		let gestures_ptr = if include_gestures && self.options.enable_gestures != 0 {
-			gestures
-		} else {
-			std::ptr::null_mut()
-		};
-		let holistic_ptr = if self.options.enable_holistic != 0 {
-			holistic
-		} else {
-			std::ptr::null_mut()
-		};
-		if let Some(poll_latest_timestamp_at) = self.api.poll_latest_timestamp_at {
-			let mut latest_timestamp_ms = -1_i64;
-			let latest_return_code = unsafe {
-				poll_latest_timestamp_at(
-					self.handle.as_ptr(),
-					timestamp_ms,
-					pose_ptr,
-					hands_ptr,
-					face_ptr,
-					gestures_ptr,
-					holistic_ptr,
-					&mut latest_timestamp_ms,
-				)
+		for (right, (p, world)) in found.hands.iter().enumerate().filter_map(|(i, h)| Some((i, h.as_ref()?))) {
+			let hand = &mut out.hands.hands[out.hands.hand_count as usize];
+			out.hands.hand_count += 1;
+			*hand = NativeHand {
+				landmarks: std::array::from_fn(|i| on_image(&p[i])),
+				world_landmarks: std::array::from_fn(|i| point(world[i])),
+				landmark_count: HAND_LANDMARK_COUNT as u32,
+				world_landmark_count: HAND_LANDMARK_COUNT as u32,
+				handedness_score: 1.0,
+				handedness_is_right: right as u8,
+				confidence: 1.0,
 			};
-			let result_timestamp_ms = (latest_return_code != 30 && latest_timestamp_ms >= 0).then_some(latest_timestamp_ms);
-			return Ok((latest_return_code, result_timestamp_ms));
 		}
-		let Some(poll_latest_at) = self.api.poll_latest_at else {
-			return Ok((submit_return_code, None));
-		};
-		let latest_return_code = unsafe {
-			poll_latest_at(
-				self.handle.as_ptr(),
-				timestamp_ms,
-				pose_ptr,
-				hands_ptr,
-				face_ptr,
-				gestures_ptr,
-				holistic_ptr,
-			)
-		};
-		Ok((latest_return_code, None))
-	}
-}
-
-impl Drop for NativeMediaPipeRuntime {
-	fn drop(&mut self) {
-		unsafe {
-			(self.api.destroy)(self.handle.as_ptr());
+		if let Some((p, scores)) = &found.face {
+			out.face = NativeFace {
+				landmarks: std::array::from_fn(|i| on_image(&p[i])),
+				landmark_count: FACE_LANDMARK_COUNT as u32,
+				confidence: 1.0,
+				blendshapes: std::array::from_fn(|i| NativeFaceBlendshape {
+					name: BLENDSHAPE_NAMES[i],
+					score: scores[i],
+				}),
+				blendshape_count: MAX_FACE_BLENDSHAPES as u32,
+			};
 		}
+		Ok(out)
 	}
 }
 
-pub fn default_dll_candidates() -> [PathBuf; 2] {
-	[
-		PathBuf::from("native/mediapipe/un-motion-mediapipe.dll"),
-		PathBuf::from("un-motion-mediapipe.dll"),
-	]
-}
-
-pub fn resolve_media_pipe_root(input: &Path) -> anyhow::Result<PathBuf> {
-	if input.join("models/pose_landmarker_lite.task").exists() {
-		return Ok(input.to_path_buf());
-	}
-	if input.file_name().is_some_and(|name| name == "mediapipe")
-		&& let Some(root) = input.parent().and_then(Path::parent)
-		&& root.join("models/pose_landmarker_lite.task").exists()
-	{
-		return Ok(root.to_path_buf());
-	}
-	anyhow::bail!(
-		"failed to locate media-pipe models from {}; pass media-pipe root or native/mediapipe directory",
-		input.display()
-	)
-}
-
-pub fn resolve_native_dir(input: &Path, media_pipe_root: &Path) -> PathBuf {
-	let direct_dll = input.join("un-motion-mediapipe.dll");
-	if direct_dll.exists() {
-		input.to_path_buf()
-	} else {
-		media_pipe_root.join("native/mediapipe")
+fn point([x, y, z]: holistic::P3) -> NativeLandmark {
+	NativeLandmark {
+		x,
+		y,
+		z,
+		visibility: 1.0,
+		presence: 1.0,
 	}
 }
 
@@ -805,66 +299,200 @@ pub fn resolve_native_dir(input: &Path, media_pipe_root: &Path) -> PathBuf {
 mod tests {
 	use super::*;
 
-	#[test]
-	fn resolve_native_dir_prefers_direct_dll_directory() {
-		let input = Path::new("native/mediapipe");
-		let root = Path::new(".");
-		let resolved = resolve_native_dir(input, root);
-		assert!(resolved.ends_with("native/mediapipe"));
+	const ALL: Parts = Parts { face: true, hands: true };
+	const ONE: Effort = Effort {
+		together: false,
+		..Effort::FULL
+	};
+
+	fn picture(at: u64) -> ImageFrame {
+		let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pose/pose-7.png");
+		let p = image::open(path).unwrap().to_rgb8();
+		ImageFrame::new_rgb8(at, at * 33_000_000, "test", p.width(), p.height(), p.into_raw()).unwrap()
+	}
+
+	fn numbers(o: &NativeMediaPipeOutput) -> Vec<f32> {
+		let hands = o.hands.hands.iter().flat_map(|h| h.landmarks.iter().chain(&h.world_landmarks));
+		let points = o
+			.pose
+			.landmarks
+			.iter()
+			.chain(&o.pose.world_landmarks)
+			.chain(&o.face.landmarks)
+			.chain(hands);
+		points
+			.flat_map(|p| [p.x, p.y, p.z, p.visibility, p.presence])
+			.chain(o.face.blendshapes.iter().map(|b| b.score))
+			.collect()
 	}
 
 	#[test]
-	fn native_struct_sizes_are_stable_enough_for_ffi() {
-		assert_eq!(std::mem::size_of::<NativeLandmark>(), 20);
-		assert_eq!(std::mem::size_of::<NativePose>(), 20 * POSE_LANDMARK_COUNT * 2 + 28);
-		assert_eq!(std::mem::size_of::<NativeHand>(), 20 * HAND_LANDMARK_COUNT * 2 + 20);
-		assert_eq!(std::mem::size_of::<NativeFaceBlendshape>(), BLENDSHAPE_NAME_BYTES + 4);
-		assert_eq!(std::mem::size_of::<NativeGestureCategory>(), GESTURE_NAME_BYTES + 4);
+	fn every_cpu_level_finds_the_same_person() {
+		let mut first: Option<Vec<Vec<f32>>> = None;
+		for level in Level::usable() {
+			let mut engine = NativeMediaPipeImageEngine::with_level(ALL, ONE, level);
+			let all: Vec<_> = (1..=3)
+				.map(|i| {
+					let o = engine.process_rgb_frame(&picture(i)).unwrap();
+					assert_eq!((o.pose.landmark_count, o.hands.hand_count, o.face.landmark_count), (33, 2, 478));
+					// 本人の右手は、画像では左に写る。
+					assert_eq!(o.hands.hands.map(|h| h.handedness_is_right), [0, 1]);
+					assert!(o.hands.hands[1].landmarks[0].x < 0.5 && o.hands.hands[0].landmarks[0].x > 0.5);
+					numbers(&o)
+				})
+				.collect();
+			let first = first.get_or_insert_with(|| all.clone());
+			for (a, b) in first.iter().flatten().zip(all.iter().flatten()) {
+				assert!((a - b).abs() < 2e-3, "{level:?}: {a} {b}");
+			}
+		}
 	}
 
 	#[test]
-	fn rgb_image_validation_rejects_short_stride_and_buffer() {
-		let bytes = [0_u8; 12];
-		assert!(
-			validate_rgb_image(RgbImageRef {
-				bytes: &bytes,
-				width: 2,
-				height: 2,
-				stride: 5
-			})
-			.is_err()
-		);
-		assert!(
-			validate_rgb_image(RgbImageRef {
-				bytes: &bytes[..11],
-				width: 2,
-				height: 2,
-				stride: 6
-			})
-			.is_err()
-		);
-		assert!(
-			validate_rgb_image(RgbImageRef {
-				bytes: &bytes,
-				width: 2,
-				height: 2,
-				stride: 6
-			})
-			.is_ok()
-		);
+	fn computing_together_changes_nothing() {
+		let [mut one, mut all] = [ONE, Effort::FULL].map(|effort| NativeMediaPipeImageEngine::new(ALL, effort));
+		for i in 1..=2 {
+			assert_eq!(
+				one.process_rgb_frame(&picture(i)).unwrap(),
+				all.process_rgb_frame(&picture(i)).unwrap()
+			);
+		}
 	}
 
 	#[test]
-	fn rgb_image_validation_rejects_dimension_overflow() {
-		let bytes = [0_u8; 1];
-		assert!(
-			validate_rgb_image(RgbImageRef {
-				bytes: &bytes,
-				width: u32::MAX,
-				height: 1,
-				stride: u32::MAX,
-			})
-			.is_err()
-		);
+	fn overlapping_the_stages_changes_nothing() {
+		let frames: Vec<_> = (1..=4).map(picture_at(picture(1))).collect();
+		let mut whole = NativeMediaPipeImageEngine::new(ALL, Effort::FULL);
+		let (mut first, mut second) = NativeMediaPipeImageEngine::new(ALL, Effort::FULL).into_stages();
+		let (tx, rx) = std::sync::mpsc::sync_channel(0);
+		std::thread::scope(|s| {
+			let frames = &frames;
+			s.spawn(move || frames.iter().for_each(|f| tx.send(first.read(f).unwrap()).unwrap()));
+			for f in frames {
+				assert_eq!(second.read(f, rx.recv().unwrap()).unwrap(), whole.process_rgb_frame(f).unwrap());
+			}
+		});
+	}
+
+	#[test]
+	fn a_still_hand_is_reused_but_never_when_the_picture_changes() {
+		let thrifty = Effort {
+			reuse_still_hands: true,
+			..Effort::FULL
+		};
+		let [mut full, mut thin] = [Effort::FULL, thrifty].map(|e| NativeMediaPipeImageEngine::new(ALL, e));
+		let mut both = |f: &ImageFrame| [&mut full, &mut thin].map(|e| e.process_rgb_frame(f).unwrap());
+		let points = |o: &NativeMediaPipeOutput| o.hands.hands.map(|h| h.landmarks);
+		let still = picture_at(picture(1));
+
+		let [a, b] = both(&still(1));
+		assert_eq!(a, b);
+		// 33ms ごとに6枚までは前の答え。体と顔は毎回読む。
+		for i in 2..=7 {
+			let [a, now] = both(&still(i));
+			assert_eq!(points(&now), points(&b), "{i}");
+			assert_eq!((&a.pose, &a.face), (&now.pose, &now.face));
+		}
+		// 200ms を過ぎたら読み直す。
+		assert_ne!(points(&both(&still(8))[1]), points(&b));
+
+		// 片手だけ塗りつぶすと、すぐに読み直し、毎回読む時と同じ答えになる。
+		let mut gone = still(9);
+		let (w, h) = (gone.width as usize, gone.height as usize);
+		for y in 0..h * 3 / 5 {
+			std::sync::Arc::make_mut(&mut gone.data)[(y * w + w * 3 / 5) * 3..(y + 1) * w * 3].fill(90);
+		}
+		let before = points(&both(&still(9))[1]);
+		gone.metadata.capture_timestamp_ns += 10_000_000;
+		let [a, now] = both(&gone);
+		assert_eq!(a.hands.hand_count, now.hands.hand_count);
+		assert_ne!(points(&now)[0], before[0]);
+	}
+
+	#[test]
+	fn unneeded_parts_are_not_read() {
+		let mut engine = NativeMediaPipeImageEngine::new(Parts { face: false, hands: false }, Effort::FULL);
+		let o = engine.process_rgb_frame(&picture(1)).unwrap();
+		assert_eq!((o.pose.landmark_count, o.hands.hand_count, o.face.landmark_count), (33, 0, 0));
+	}
+
+	#[test]
+	fn an_empty_picture_and_odd_sizes_are_safe() {
+		let mut engine = NativeMediaPipeImageEngine::new(ALL, Effort::FULL);
+		engine.process_rgb_frame(&picture(9)).unwrap();
+		for (w, h) in [(640, 480), (1, 1), (3, 700), (700, 3)] {
+			let blank = ImageFrame::new_rgb8(1, 0, "test", w, h, vec![0u8; (w * h * 3) as usize]).unwrap();
+			for _ in 0..2 {
+				engine.process_rgb_frame(&blank).unwrap();
+			}
+			let o = engine.process_rgb_frame(&blank).unwrap();
+			assert_eq!(*o, NativeMediaPipeOutput::default(), "{w}x{h}");
+		}
+	}
+
+	#[test]
+	fn a_padded_picture_reads_the_same() {
+		let tight = picture(1);
+		let mut padded = tight.clone();
+		padded.stride_bytes += 13;
+		padded.data = tight
+			.data
+			.chunks(tight.stride_bytes as usize)
+			.flat_map(|row| row.iter().copied().chain([200; 13]))
+			.collect();
+		let [a, b] = [&tight, &padded].map(|p| NativeMediaPipeImageEngine::new(ALL, Effort::FULL).process_rgb_frame(p).unwrap());
+		assert_eq!(a, b);
+	}
+
+	#[test]
+	fn broken_frames_are_refused() {
+		let good = ImageFrame::new_rgb8(1, 0, "test", 2, 2, vec![0u8; 12]).unwrap();
+		let mut engine = NativeMediaPipeImageEngine::new(Parts { face: false, hands: false }, ONE);
+		let mut refuse = |change: fn(&mut ImageFrame), text: &str| {
+			let mut f = good.clone();
+			change(&mut f);
+			let error = engine.process_rgb_frame(&f).unwrap_err().to_string();
+			assert!(error.contains(text), "{error}");
+		};
+		refuse(|f| f.pixel_format = PixelFormat::Rgba8, "Rgb8");
+		refuse(|f| f.data = vec![0; 11].into(), "stride * height");
+		refuse(|f| f.stride_bytes = 5, "width * 3");
+		refuse(|f| f.width = 0, "non-zero");
+	}
+
+	/// 速さを測る。`cargo test --release -p un-motion-mediapipe-native speed -- --ignored --nocapture`
+	#[test]
+	#[ignore = "takes a while and needs a quiet PC"]
+	fn speed() {
+		let frames: Vec<_> = (1..=80).map(picture_at(picture(1))).collect();
+		for level in Level::usable() {
+			for together in [false, true] {
+				let start = std::time::Instant::now();
+				let mut engine = NativeMediaPipeImageEngine::with_level(ALL, Effort { together, ..ONE }, level);
+				let open = start.elapsed().as_secs_f64() * 1e3;
+				let mut ms: Vec<_> = frames
+					.iter()
+					.map(|f| {
+						let t = std::time::Instant::now();
+						engine.process_rgb_frame(f).unwrap();
+						t.elapsed().as_secs_f64() * 1e3
+					})
+					.skip(10)
+					.collect();
+				ms.sort_by(f64::total_cmp);
+				println!(
+					"{level:?} together={together} open {open:.0} ms, median {:.1} ms, P95 {:.1} ms",
+					ms[35], ms[66]
+				);
+			}
+		}
+	}
+
+	fn picture_at(base: ImageFrame) -> impl Fn(u64) -> ImageFrame {
+		move |i| {
+			let mut f = base.clone();
+			f.metadata.capture_timestamp_ns = i * 33_000_000;
+			f
+		}
 	}
 }

@@ -27,7 +27,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use un_motion_frame::{HandMotion, HumanoidBone, MotionSignalValue, Quatf, TransformSample, UNMotionFrame, Vec3f};
+use un_motion_frame::{EyeMotion, GazeSample, HandMotion, HumanoidBone, MotionSignalValue, Quatf, TransformSample, UNMotionFrame, Vec3f};
 
 // ============================================================================
 // Stage 種別
@@ -207,6 +207,7 @@ impl BoneSubsetConfig {
 				self.legs_enabled
 			}
 			HumanoidBone::LeftFoot | HumanoidBone::LeftToes | HumanoidBone::RightFoot | HumanoidBone::RightToes => self.feet_enabled,
+			HumanoidBone::Unknown => true,
 		}
 	}
 }
@@ -559,12 +560,22 @@ impl ModifierStage for BoneFilterStage {
 				face.head = None;
 			}
 		}
-		if !self.config.head_enabled {
+		let off = un_motion_frame::PartInfo {
+			absence: Some(un_motion_frame::Absence::Disabled),
+			..Default::default()
+		};
+		if !self.config.face_enabled || !self.config.head_enabled {
 			frame.eyes = None;
+			frame.parts.eyes = off;
+		}
+		if !self.config.face_enabled {
+			frame.parts.face = off;
 		}
 		if !self.config.hands_enabled {
 			frame.left_hand = None;
 			frame.right_hand = None;
+			frame.parts.left_hand = off;
+			frame.parts.right_hand = off;
 		}
 		frame.signals.retain(|signal| self.signal_enabled(&signal.name));
 	}
@@ -1260,6 +1271,23 @@ impl ModifierStage for SmoothingStage {
 				self.smooth_hand_motion(false, hand, timestamp_ns);
 			}
 		}
+		if let Some(eyes) = frame.eyes.as_mut() {
+			for (name, gaze) in [
+				("eyes.left", &mut eyes.left_gaze),
+				("eyes.right", &mut eyes.right_gaze),
+				("eyes.combined", &mut eyes.combined_gaze),
+			] {
+				if let Some(gaze) = gaze {
+					let d = self.step_named_translation(name, gaze.direction, timestamp_ns, gaze.confidence);
+					let length = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt().max(1e-6);
+					gaze.direction = Vec3f {
+						x: d.x / length,
+						y: d.y / length,
+						z: d.z / length,
+					};
+				}
+			}
+		}
 		for signal in frame.signals.iter_mut() {
 			let MotionSignalValue::Scalar(value) = signal.value else {
 				continue;
@@ -1380,14 +1408,48 @@ impl ModifierStage for MirrorStage {
 				expr.name = swap_left_right_in_expression_name(&expr.name);
 			}
 		}
+		// 同じ表情と視線は、名前付きの値としても運ぶ。片方だけ替えると、受け手で両側が動く。
+		for signal in &mut frame.signals {
+			if signal.name.starts_with("face.") {
+				signal.name = swap_left_right_in_expression_name(&signal.name);
+			} else if let Some((side, axis)) = signal.name.strip_prefix("eye.").and_then(|rest| rest.split_once('.')) {
+				if axis == "yaw"
+					&& mirror_transforms
+					&& let MotionSignalValue::Scalar(value) = &mut signal.value
+				{
+					*value = -*value;
+				}
+				signal.name = match side {
+					"left" => format!("eye.right.{axis}"),
+					"right" => format!("eye.left.{axis}"),
+					_ => continue,
+				};
+			}
+		}
 		if self.bone_subset.hands_enabled {
 			if mirror_transforms {
 				mirror_hand_motion(frame.left_hand.as_mut());
 				mirror_hand_motion(frame.right_hand.as_mut());
 			}
 			std::mem::swap(&mut frame.left_hand, &mut frame.right_hand);
+			std::mem::swap(&mut frame.parts.left_hand, &mut frame.parts.right_hand);
+		}
+		if let Some(eyes) = frame.eyes.as_mut() {
+			std::mem::swap(&mut eyes.left_gaze, &mut eyes.right_gaze);
+			std::mem::swap(&mut eyes.blink_left, &mut eyes.blink_right);
+			if mirror_transforms {
+				for gaze in gazes(eyes) {
+					gaze.direction.x = -gaze.direction.x;
+				}
+			}
 		}
 	}
+}
+
+fn gazes(eyes: &mut EyeMotion) -> impl Iterator<Item = &mut GazeSample> {
+	[&mut eyes.left_gaze, &mut eyes.right_gaze, &mut eyes.combined_gaze]
+		.into_iter()
+		.flatten()
 }
 
 fn mirror_hand_motion(hand: Option<&mut HandMotion>) {
@@ -1468,6 +1530,7 @@ fn humanoid_bone_key(bone: HumanoidBone) -> &'static str {
 		RightLowerLeg => "RightLowerLeg",
 		RightFoot => "RightFoot",
 		RightToes => "RightToes",
+		Unknown => "",
 	}
 }
 
@@ -2056,6 +2119,51 @@ mod tests {
 			confidence: 1.0,
 			source_index: Some(0),
 			state: SampleState::Valid,
+		}
+	}
+
+	#[test]
+	fn a_recording_as_sent_needs_no_settings_and_the_other_kind_does() {
+		use un_motion_record::clip::{Clip, Now, Play, Player};
+		let dir = tempfile::tempdir().unwrap();
+		let config = ModifierConfig {
+			mirror: MirrorConfig {
+				mode: MirrorMode::MirrorOutput,
+			},
+			..Default::default()
+		};
+		let raw = frame_with_head_rotation(FrameQuat {
+			x: 0.,
+			y: 0.6,
+			z: 0.,
+			w: 0.8,
+		});
+		let mut sent = raw.clone();
+		apply_modifier(&mut sent, &config);
+		assert_ne!(head_rotation(&raw), head_rotation(&sent));
+		for as_sent in [true, false] {
+			let path = dir.path().join(format!("{as_sent}.unmotion"));
+			let tap = crate::RecordTap::default();
+			tap.begin(&path, as_sent.then(|| crate::as_sent(&config, None))).unwrap();
+			for _ in 0..2 {
+				tap.offer(&std::sync::Arc::new(raw.clone()));
+				std::thread::sleep(std::time::Duration::from_millis(5));
+			}
+			tap.end().unwrap();
+			let clip = Clip::open(&path).unwrap();
+			assert_eq!(clip.as_sent(), as_sent);
+			let play = Play {
+				start: 0,
+				end: None,
+				repeat: false,
+			};
+			let Now::Next(mut played) = Player::new(clip, play).unwrap().at(0).unwrap() else {
+				panic!("nothing was played");
+			};
+			if !as_sent {
+				apply_modifier(&mut played, &config);
+			}
+			assert_eq!(head_rotation(&played), head_rotation(&sent));
 		}
 	}
 
@@ -3014,6 +3122,22 @@ mod tests {
 	fn mirror_output_swaps_top_level_hands_and_flips_finger_transforms() {
 		let mut frame = UNMotionFrame::new(1);
 		frame.left_hand = Some(make_left_hand_motion());
+		frame.parts.right_hand.absence = Some(un_motion_frame::Absence::Occluded);
+		frame.eyes = Some(EyeMotion {
+			tracking_state: TrackingState::Valid,
+			confidence: 1.0,
+			left_gaze: Some(GazeSample {
+				origin: None,
+				direction: Vec3f { x: 0.6, y: 0.0, z: 0.8 },
+				target: None,
+				confidence: 1.0,
+				source_index: None,
+			}),
+			right_gaze: None,
+			combined_gaze: None,
+			blink_left: None,
+			blink_right: None,
+		});
 		let mut pipeline = ModifierPipeline::from_config(&ModifierConfig {
 			mirror: MirrorConfig {
 				mode: MirrorMode::MirrorOutput,
@@ -3022,6 +3146,10 @@ mod tests {
 		});
 		pipeline.apply(&mut frame);
 
+		let eyes = frame.eyes.take().unwrap();
+		assert!(eyes.left_gaze.is_none());
+		assert_eq!(eyes.right_gaze.unwrap().direction.x, -0.6);
+		assert_eq!(frame.parts.left_hand.absence, Some(un_motion_frame::Absence::Occluded));
 		assert!(frame.left_hand.is_none(), "left hand should move to right hand");
 		let hand = frame.right_hand.expect("mirrored right hand");
 		let wrist = hand.wrist.expect("wrist");
@@ -3090,6 +3218,37 @@ mod tests {
 		// hands_enabled=false なので LeftHand は filter で除外される。残るのは Head のみ。
 		assert_eq!(bones.len(), 1);
 		assert_eq!(bones[0].bone, HumanoidBone::Head);
+	}
+
+	#[test]
+	fn mirroring_moves_the_named_values_with_the_face() {
+		for (mode, yaw) in [(MirrorMode::MirrorOutput, -0.4), (MirrorMode::SwapSides, 0.4)] {
+			let mut frame = UNMotionFrame::new(1);
+			for (name, value) in [("face.eyeBlinkLeft", 0.7), ("eye.left.yaw", 0.4), ("eye.right.pitch", 0.2)] {
+				frame.signals.push(un_motion_frame::MotionSignal {
+					name: name.into(),
+					value: MotionSignalValue::Scalar(value),
+					confidence: 1.0,
+					source_index: None,
+					state: SampleState::Valid,
+				});
+			}
+			let mut pipeline = ModifierPipeline::from_config(&ModifierConfig {
+				mirror: MirrorConfig { mode },
+				..ModifierConfig::default()
+			});
+			pipeline.apply(&mut frame);
+			let got: Vec<_> = frame.signals.iter().map(|s| (s.name.as_str(), s.value.clone())).collect();
+			let scalar = MotionSignalValue::Scalar;
+			assert_eq!(
+				got,
+				[
+					("face.eyeBlinkRight", scalar(0.7)),
+					("eye.right.yaw", scalar(yaw)),
+					("eye.left.pitch", scalar(0.2))
+				]
+			);
+		}
 	}
 
 	#[test]

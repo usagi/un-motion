@@ -1,7 +1,18 @@
+mod anim;
+pub mod blend;
+mod bvh;
+pub mod clip;
+pub mod exchange;
+mod gltf;
+mod moves;
+mod muscles;
+mod quat;
+mod rig;
+
 use std::io::{ErrorKind, Read, Write};
 
 use anyhow::Context;
-use un_motion_frame::UNMotionFrame;
+use un_motion_frame::{MotionHeader, UNMotionFrame};
 use un_motion_interfaces::OutputSink;
 
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -100,8 +111,25 @@ fn decode_next_frame<R: Read>(reader: &mut R, payload: &mut Vec<u8>) -> anyhow::
 	}
 	payload.resize(payload_len, 0);
 	reader.read_exact(payload).context("failed to read frame payload")?;
-	let frame = rmp_serde::from_slice(payload).context("messagepack decode failed")?;
+	let mut frame: UNMotionFrame = rmp_serde::from_slice(payload).context("messagepack decode failed")?;
+	upgrade(&mut frame);
 	Ok(Some(frame))
+}
+
+/// 版1 の記録は、指の x と y が体と逆の軸で入っている。版2 と同じ軸へ直す。
+fn upgrade(frame: &mut UNMotionFrame) {
+	if frame.header.version_major != 1 {
+		return;
+	}
+	let hands = [&mut frame.left_hand, &mut frame.right_hand].into_iter().flatten();
+	for rotation in hands
+		.flat_map(|hand| &mut hand.fingers)
+		.flat_map(|finger| &mut finger.joints)
+		.filter_map(|joint| joint.rotation.as_mut())
+	{
+		(rotation.x, rotation.y) = (-rotation.x, -rotation.y);
+	}
+	(frame.header.version_major, frame.header.version_minor) = (MotionHeader::VERSION_MAJOR, MotionHeader::VERSION_MINOR);
 }
 
 fn read_frame_length_prefix<R: Read>(reader: &mut R) -> anyhow::Result<Option<[u8; 4]>> {
@@ -159,6 +187,44 @@ mod tests {
 		assert_eq!(frames.len(), 2);
 		assert_eq!(frames[0].header.sequence, 10);
 		assert_eq!(frames[1].header.sequence, 11);
+	}
+
+	#[test]
+	fn fingers_of_an_old_recording_are_turned_to_the_axes_of_the_body() {
+		use un_motion_frame::{Finger, FingerPose, HandMotion, Quatf, TrackingState, TransformSample};
+		for (version, expected) in [(1, -0.6), (MotionHeader::VERSION_MAJOR, 0.6)] {
+			let mut frame = UNMotionFrame::new(1);
+			frame.header.version_major = version;
+			let joint = TransformSample {
+				translation: None,
+				rotation: Some(Quatf {
+					x: 0.6,
+					y: 0.0,
+					z: 0.0,
+					w: 0.8,
+				}),
+				scale: None,
+				linear_velocity: None,
+				angular_velocity: None,
+			};
+			frame.right_hand = Some(HandMotion {
+				tracking_state: TrackingState::Valid,
+				confidence: 1.0,
+				wrist: Some(joint.clone()),
+				fingers: vec![FingerPose {
+					finger: Finger::Index,
+					confidence: 1.0,
+					joints: vec![joint],
+				}],
+			});
+			let mut recorder = MessagePackStreamRecorder::new(Vec::<u8>::new());
+			recorder.write_frame(&frame).unwrap();
+			let frame = decode_framed_stream(recorder.into_inner().as_slice()).unwrap().remove(0);
+			let hand = frame.right_hand.unwrap();
+			assert_eq!(hand.fingers[0].joints[0].rotation.unwrap().x, expected);
+			assert_eq!(hand.wrist.unwrap().rotation.unwrap().x, 0.6);
+			assert_eq!(frame.header.version_major, MotionHeader::VERSION_MAJOR);
+		}
 	}
 
 	#[test]

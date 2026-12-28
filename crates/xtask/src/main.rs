@@ -19,11 +19,13 @@ use std::collections::BTreeMap;
 use un_motion_frame::{
 	ExpressionSample, Quatf, SampleState, TrackingState, TransformSample as UnmotionTransformSample, UNMotionFrame, Vec3f,
 };
-use un_motion_frame_zenoh::{Subscriber, TopicMode, ZenohSubscriberBackend, ZenohTopicStrategy};
+use un_motion_frame_zenoh::{Subscriber, TopicMode, ZenohTopicStrategy};
 use un_motion_input_vmc::{VmcInputFrame, VmcPacketDecoder, VmcTransform};
 
 mod build;
 mod unmf_capture;
+mod unpm;
+mod unpm_pack;
 
 fn main() -> Result<()> {
 	let repo = repo_root()?;
@@ -37,9 +39,8 @@ fn main() -> Result<()> {
 		"check" => cargo_simple(&repo, "check", ["check", "--workspace"]),
 		"test" => cargo_simple(&repo, "test", ["test", "--workspace"]),
 		"build" => build::run_build(&repo, args.collect()),
-		"frontend" => frontend(&repo, args.collect()),
 		"core" => core(&repo, args.collect()),
-		"make-release-package" => make_release_package(&repo, args.collect()),
+		"make-unpm-package" => unpm::make_unpm_package(&repo, args.collect()),
 		"license-report" => license_report(&repo, args.collect()),
 		"verify" => verify(&repo, args.collect()),
 		"image" => image_command(&repo, args.collect()),
@@ -98,7 +99,7 @@ fn run_capturer(repo: &Path, raw_args: Vec<OsString>) -> Result<()> {
 		profile.path.display()
 	);
 
-	let mut cmd = Command::new(resolve_tool("cargo"));
+	let mut cmd = Command::new("cargo");
 	cmd.current_dir(repo).arg("run");
 	if args.release {
 		cmd.arg("--release");
@@ -239,19 +240,6 @@ fn print_run_capturer_usage() {
 	eprintln!(
 		"usage: cargo xtask run-capturer --profile Dev1 [--profile-root PATH] [--release] [--log FILTER] [--experimental-flicker-test] [-- capturer args]"
 	);
-}
-
-fn frontend(repo: &Path, args: Vec<OsString>) -> Result<()> {
-	let subcommand = args.first().map(|arg| arg.to_string_lossy()).unwrap_or_else(|| "build".into());
-	match subcommand.as_ref() {
-		"build" => run(repo.join("apps/un-motion-supervisor"), "npm", ["run", "build"]),
-		"install" | "ci" => run(repo.join("apps/un-motion-supervisor"), "npm", ["ci"]),
-		"--help" | "-h" | "help" => {
-			eprintln!("usage: cargo xtask frontend <build|ci>");
-			Ok(())
-		}
-		other => bail!("unknown frontend subcommand: {other}"),
-	}
 }
 
 #[derive(Debug)]
@@ -1239,7 +1227,7 @@ fn spawn_core_smoke_process(repo: &Path, args: &CoreSmokeArgs, temp_root: &Path,
 		command.arg("--bind").arg(addr.to_string());
 		command
 	} else {
-		let mut command = Command::new(resolve_tool("cargo"));
+		let mut command = Command::new("cargo");
 		command
 			.arg("run")
 			.arg("--quiet")
@@ -1807,141 +1795,6 @@ fn vmc_transform_packet(addr: &str, name: &str, px: f32, py: f32, pz: f32, rx: f
 	})
 }
 
-fn make_release_package(repo: &Path, raw_args: Vec<OsString>) -> Result<()> {
-	let args = parse_make_release_package_args(raw_args)?;
-	let version = match args.version {
-		Some(version) => version,
-		None => default_release_version(repo)?,
-	};
-	let file_version = package_file_version(&version)?;
-	let package_name = format!("un-motion-{file_version}");
-	let output_dir = absolutize(repo, &args.output_dir);
-	let output_zip = output_dir.join(format!("{package_name}.zip"));
-	let release_dir = absolutize(repo, &args.target_dir).join("release");
-	let staging_root = release_dir.join("package");
-	let staging_dir = staging_root.join(&package_name);
-
-	if !args.skip_build {
-		build::build_binaries_in(repo, true, Some(&args.target_dir))?;
-	}
-	build::verify_normal_build(&release_dir)?;
-
-	fs::create_dir_all(&output_dir).with_context(|| format!("failed to create {}", output_dir.display()))?;
-	if staging_dir.exists() {
-		fs::remove_dir_all(&staging_dir).with_context(|| format!("failed to clean {}", staging_dir.display()))?;
-	}
-	fs::create_dir_all(&staging_dir).with_context(|| format!("failed to create {}", staging_dir.display()))?;
-
-	let core_exe = release_dir.join(format!("un-motion-core{}", env::consts::EXE_SUFFIX));
-	if !core_exe.exists() {
-		bail!("release core executable was not produced: {}", core_exe.display());
-	}
-	let supervisor_exe = release_dir.join(format!("un-motion-supervisor{}", env::consts::EXE_SUFFIX));
-	if !supervisor_exe.exists() {
-		bail!("release supervisor executable was not produced: {}", supervisor_exe.display());
-	}
-	let capturer_exe = release_dir.join(format!("un-motion-capturer{}", env::consts::EXE_SUFFIX));
-	if !capturer_exe.exists() {
-		bail!("release capturer executable was not produced: {}", capturer_exe.display());
-	}
-	let native_artifacts = release_native_artifacts(repo)?;
-	let model_artifacts = release_model_artifacts(repo)?;
-
-	copy_release_file(&core_exe, &staging_dir.join(format!("un-motion-core{}", env::consts::EXE_SUFFIX)))?;
-	copy_release_file(
-		&supervisor_exe,
-		&staging_dir.join(format!("un-motion-supervisor{}", env::consts::EXE_SUFFIX)),
-	)?;
-	copy_release_file(
-		&capturer_exe,
-		&staging_dir.join(format!("un-motion-capturer{}", env::consts::EXE_SUFFIX)),
-	)?;
-	copy_release_file(
-		&release_dir.join(build::NORMAL_BUILD_RECEIPT),
-		&staging_dir.join(build::NORMAL_BUILD_RECEIPT),
-	)?;
-	build::verify_normal_build(&staging_dir)?;
-	for artifact in &native_artifacts {
-		copy_release_file(&artifact.source, &staging_dir.join(&artifact.package_path))?;
-	}
-	for artifact in &model_artifacts {
-		copy_release_file(&artifact.source, &staging_dir.join(&artifact.package_path))?;
-	}
-	copy_release_file(&repo.join("README.md"), &staging_dir.join("README.md"))?;
-	stage_release_docs(repo, &staging_dir)?;
-	copy_release_file(&repo.join("LICENSE"), &staging_dir.join("LICENSE"))?;
-	copy_release_file(&repo.join("THIRD_PARTY_NOTICES.md"), &staging_dir.join("THIRD_PARTY_NOTICES.md"))?;
-	copy_release_dir(&repo.join("LICENSES"), &staging_dir.join("LICENSES"))?;
-	write_dependency_license_report(repo, &staging_dir.join("THIRD_PARTY_DEPENDENCIES.md"))?;
-	copy_release_file(
-		&repo.join("configs/desktop.example.toml"),
-		&staging_dir.join("configs/desktop.example.toml"),
-	)?;
-	copy_release_file(
-		&repo.join("configs/pipeline-policy.example.toml"),
-		&staging_dir.join("configs/pipeline-policy.example.toml"),
-	)?;
-	let supervisor_launcher_name = supervisor_launcher_name();
-	fs::write(staging_dir.join(supervisor_launcher_name), supervisor_launcher_script())
-		.with_context(|| format!("failed to write {}", staging_dir.join(supervisor_launcher_name).display()))?;
-	let manifest = release_package_manifest(&package_name, &version, &native_artifacts, &model_artifacts);
-	fs::write(staging_dir.join("PACKAGE.txt"), manifest)
-		.with_context(|| format!("failed to write {}", staging_dir.join("PACKAGE.txt").display()))?;
-
-	create_release_archive(&staging_root, &staging_dir, &output_zip)?;
-
-	if !args.keep_staging {
-		fs::remove_dir_all(&staging_dir).with_context(|| format!("failed to remove {}", staging_dir.display()))?;
-		if staging_root.exists() && fs::read_dir(&staging_root)?.next().is_none() {
-			fs::remove_dir(&staging_root).with_context(|| format!("failed to remove {}", staging_root.display()))?;
-		}
-	}
-
-	let size = fs::metadata(&output_zip)
-		.with_context(|| format!("failed to stat {}", output_zip.display()))?
-		.len();
-	println!("Release package created:");
-	println!("- Path: {}", output_zip.display());
-	println!("- Size: {size} bytes");
-	println!("PACKAGE_PATH={}", output_zip.display());
-	Ok(())
-}
-
-const RELEASE_PACKAGE_DOCS: &[&str] = &[
-	"assets/brand/un-motion-artwork-supervisor.png",
-	"docs/update-and-recovery.md",
-	"docs/architecture.md",
-	"docs/capturer-pipeline.md",
-	"docs/vrc-osc-output.md",
-	"docs/release-readiness.md",
-	"docs/media-pipe-native-requirements.md",
-	"docs/development-guidelines.md",
-	"docs/xtask.md",
-	// Linked from the bundled xtask guide.
-	"docs/research-video-sources.md",
-];
-
-fn stage_release_docs(repo: &Path, staging: &Path) -> Result<()> {
-	for relative in RELEASE_PACKAGE_DOCS {
-		copy_release_file(&repo.join(relative), &staging.join(relative))?;
-	}
-	Ok(())
-}
-
-fn create_release_archive(staging_root: &Path, staging_dir: &Path, output: &Path) -> Result<()> {
-	let parent = output.parent().context("release ZIP needs a parent directory")?;
-	fs::create_dir_all(parent)?;
-	let temporary = tempfile::NamedTempFile::new_in(parent)?;
-	let mut writer = zip::ZipWriter::new(temporary.reopen()?);
-	let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-	add_dir_to_zip(&mut writer, options, staging_root, staging_dir)?;
-	writer.finish().context("failed to finish release ZIP")?.sync_all()?;
-	temporary
-		.persist(output)
-		.map_err(|error| anyhow::anyhow!("failed to replace release ZIP: {}", error.error))?;
-	Ok(())
-}
-
 fn license_report(repo: &Path, raw_args: Vec<OsString>) -> Result<()> {
 	let mut output = PathBuf::from("target/license-report/THIRD_PARTY_DEPENDENCIES.md");
 	let mut iter = raw_args.into_iter();
@@ -1973,13 +1826,12 @@ struct DependencyLicenseRow {
 fn write_dependency_license_report(repo: &Path, output: &Path) -> Result<()> {
 	let mut rows = Vec::new();
 	rows.extend(rust_dependency_license_rows(repo)?);
-	rows.extend(npm_dependency_license_rows(repo)?);
 	rows.sort();
 	rows.dedup();
 
 	let mut markdown = String::from(
 		"# Third-party dependency license report\n\n\
-This report is generated from `Cargo.lock` / `cargo metadata` and `apps/un-motion-supervisor/package-lock.json`. It is a release audit aid, not legal advice.\n\n\
+This report is generated from `Cargo.lock` / `cargo metadata`. It is a release audit aid, not legal advice.\n\n\
 ## Dependencies\n\n\
 | Ecosystem | Package | Version | License | Source |\n\
 | --- | --- | --- | --- | --- |\n",
@@ -2001,7 +1853,7 @@ This report is generated from `Cargo.lock` / `cargo metadata` and `apps/un-motio
 }
 
 fn rust_dependency_license_rows(repo: &Path) -> Result<Vec<DependencyLicenseRow>> {
-	let output = Command::new(resolve_tool("cargo"))
+	let output = Command::new("cargo")
 		.current_dir(repo)
 		.args(["metadata", "--format-version", "1", "--locked"])
 		.output()
@@ -2032,42 +1884,6 @@ fn rust_dependency_license_rows(repo: &Path) -> Result<Vec<DependencyLicenseRow>
 	Ok(rows)
 }
 
-fn npm_dependency_license_rows(repo: &Path) -> Result<Vec<DependencyLicenseRow>> {
-	let lockfile = repo.join("apps/un-motion-supervisor/package-lock.json");
-	let lock: serde_json::Value =
-		serde_json::from_str(&fs::read_to_string(&lockfile).with_context(|| format!("failed to read {}", lockfile.display()))?)
-			.with_context(|| format!("failed to parse {}", lockfile.display()))?;
-	let mut rows = Vec::new();
-	let packages = lock
-		.get("packages")
-		.and_then(serde_json::Value::as_object)
-		.context("package-lock.json has no packages object")?;
-	for (path, package) in packages {
-		let Some(name) = npm_lock_package_name(path) else {
-			continue;
-		};
-		rows.push(DependencyLicenseRow {
-			ecosystem: "npm".to_string(),
-			name,
-			version: json_string(package, "version"),
-			license: json_string(package, "license"),
-			source: json_string(package, "resolved"),
-		});
-	}
-	Ok(rows)
-}
-
-fn npm_lock_package_name(path: &str) -> Option<String> {
-	let parts: Vec<&str> = path.split('/').collect();
-	let index = parts.iter().rposition(|part| *part == "node_modules")?;
-	let name = *parts.get(index + 1)?;
-	if name.starts_with('@') {
-		Some(format!("{}/{}", name, parts.get(index + 2)?))
-	} else {
-		Some(name.to_string())
-	}
-}
-
 fn json_string(value: &serde_json::Value, key: &str) -> String {
 	value
 		.get(key)
@@ -2079,47 +1895,6 @@ fn json_string(value: &serde_json::Value, key: &str) -> String {
 
 fn markdown_escape_cell(value: &str) -> String {
 	value.replace('|', "\\|").replace('\n', " ")
-}
-
-#[derive(Debug)]
-struct ReleaseArtifact {
-	source: PathBuf,
-	package_path: String,
-}
-
-fn release_native_artifacts(repo: &Path) -> Result<Vec<ReleaseArtifact>> {
-	let mut artifacts = Vec::new();
-	for name in ["un-motion-mediapipe.dll", "opencv_world3410.dll"] {
-		let source = repo.join("native/mediapipe").join(name);
-		if !source.exists() {
-			bail!("missing native release artifact: {}", source.display());
-		}
-		artifacts.push(ReleaseArtifact {
-			source,
-			package_path: name.to_string(),
-		});
-	}
-	Ok(artifacts)
-}
-
-fn release_model_artifacts(repo: &Path) -> Result<Vec<ReleaseArtifact>> {
-	let mut artifacts = Vec::new();
-	for name in [
-		"pose_landmarker_lite.task",
-		"hand_landmarker.task",
-		"face_landmarker.task",
-		"holistic_landmarker.task",
-	] {
-		let source = repo.join("apps/un-motion-supervisor/public/mediapipe/models").join(name);
-		if !source.exists() {
-			bail!("missing model release artifact: {}", source.display());
-		}
-		artifacts.push(ReleaseArtifact {
-			source,
-			package_path: format!("models/{name}"),
-		});
-	}
-	Ok(artifacts)
 }
 
 const PENN_ACTION_URL: &str = "https://www.cis.upenn.edu/~kostas/Penn_Action.tar.gz";
@@ -2587,8 +2362,6 @@ fn desktop_file_video_config_toml(
 		r#"[desktop.runtime_selection]
 device = ""
 engine = "mediapipe-native"
-mediaPipeRunningMode = "video"
-mediaPipeHolisticEnabled = true
 fps = {fps}
 resolution = "{width}x{height}"
 zenohEnabled = false
@@ -2618,7 +2391,6 @@ smoothingPreset = "adaptive"
 
 [desktop.runtime_selection.modifier.postProcessRules]
 headFromPose = true
-headFromFaceMatrix = true
 headReconcile = true
 neutralEyeFallback = true
 handCameraTarget = true
@@ -2706,7 +2478,7 @@ fn extract_penn_action_archive(archive: &Path, raw_dir: &Path, force: bool) -> R
 		return Ok(());
 	}
 	fs::create_dir_all(raw_dir).with_context(|| format!("failed to create {}", raw_dir.display()))?;
-	let mut cmd = Command::new(resolve_tool("tar"));
+	let mut cmd = Command::new("tar");
 	cmd.arg("-xzf").arg(archive).arg("-C").arg(raw_dir);
 	run_command("extract Penn Action", &mut cmd)
 }
@@ -3032,7 +2804,7 @@ fn find_file_named(root: &Path, name: &str) -> Result<PathBuf> {
 }
 
 fn find_tool(program: &str) -> Result<OsString> {
-	let tool = resolve_tool(program);
+	let tool = program;
 	let mut cmd = Command::new(if cfg!(windows) { "where" } else { "which" });
 	cmd.arg(&tool);
 	let output = cmd.output().with_context(|| format!("failed to locate {program}"))?;
@@ -3051,239 +2823,21 @@ fn path_slash(path: &Path) -> String {
 	path.to_string_lossy().replace('\\', "/")
 }
 
-#[derive(Debug)]
-struct MakeReleasePackageArgs {
-	version: Option<String>,
-	output_dir: PathBuf,
-	target_dir: PathBuf,
-	skip_build: bool,
-	keep_staging: bool,
-}
-
-fn parse_make_release_package_args(raw_args: Vec<OsString>) -> Result<MakeReleasePackageArgs> {
-	let mut version = None;
-	let mut output_dir = PathBuf::from("release-packages");
-	let mut target_dir = PathBuf::from("target");
-	let mut skip_build = false;
-	let mut keep_staging = false;
-	let mut iter = raw_args.into_iter();
-	while let Some(arg) = iter.next() {
-		match arg.to_string_lossy().as_ref() {
-			"--version" => version = Some(next_value(&mut iter, "--version")?.to_string_lossy().into_owned()),
-			"--output-dir" => output_dir = PathBuf::from(next_value(&mut iter, "--output-dir")?),
-			"--target-dir" => target_dir = PathBuf::from(next_value(&mut iter, "--target-dir")?),
-			"--skip-build" => skip_build = true,
-			"--keep-staging" => keep_staging = true,
-			"--help" | "-h" => {
-				eprintln!(
-					"usage: cargo xtask make-release-package [--version 1.2.3.beta-1] [--output-dir release-packages] [--target-dir PATH] [--skip-build] [--keep-staging]"
-				);
-				std::process::exit(0);
-			}
-			other => bail!("unexpected make-release-package argument: {other}"),
-		}
-	}
-	Ok(MakeReleasePackageArgs {
-		version,
-		output_dir,
-		target_dir,
-		skip_build,
-		keep_staging,
-	})
-}
-
-fn default_release_version(repo: &Path) -> Result<String> {
-	let package_json = repo.join("apps/un-motion-supervisor/package.json");
-	let raw = fs::read_to_string(&package_json).with_context(|| format!("failed to read {}", package_json.display()))?;
-	let value: serde_json::Value = serde_json::from_str(&raw).with_context(|| format!("failed to parse {}", package_json.display()))?;
-	let version = value
-		.get("version")
-		.and_then(|value| value.as_str())
-		.map(str::trim)
-		.filter(|version| !version.is_empty())
-		.with_context(|| format!("version is missing in {}", package_json.display()))?;
-	Ok(version.to_string())
-}
-
-fn package_file_version(version: &str) -> Result<String> {
-	let trimmed = version.trim();
-	if trimmed.is_empty() {
-		bail!("--version must not be empty");
-	}
-	let normalized = trimmed.replace(".alpha", "-alpha").replace(".beta", "-beta").replace(".rc", "-rc");
-	if !normalized.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-') {
-		bail!("--version may only contain ASCII letters, digits, '.', and '-' after prerelease normalization");
-	}
-	Ok(normalized)
-}
-
-fn release_package_manifest(
-	package_name: &str,
-	version: &str,
-	native_artifacts: &[ReleaseArtifact],
-	model_artifacts: &[ReleaseArtifact],
-) -> String {
-	format!(
-		"package: {package_name}\nversion: {version}\nlauncher: {}\ncore_executable: un-motion-core{}\nsupervisor_executable: un-motion-supervisor{}\ncapturer_executable: un-motion-capturer{}\nnative_artifacts:\n{}\nmodel_artifacts:\n{}\n",
-		supervisor_launcher_name(),
-		env::consts::EXE_SUFFIX,
-		env::consts::EXE_SUFFIX,
-		env::consts::EXE_SUFFIX,
-		native_artifacts
-			.iter()
-			.map(|artifact| format!("- {}", artifact.package_path))
-			.collect::<Vec<_>>()
-			.join("\n"),
-		model_artifacts
-			.iter()
-			.map(|artifact| format!("- {}", artifact.package_path))
-			.collect::<Vec<_>>()
-			.join("\n")
-	)
-}
-
-fn supervisor_launcher_name() -> &'static str {
-	if cfg!(windows) {
-		"Start UN Motion Supervisor.bat"
-	} else {
-		"start-un-motion-supervisor.sh"
-	}
-}
-
-/// Supervisor を起動する launcher script。Supervisor は内部で
-/// `un-motion-capturer.exe` を loopback に spawn するため、ここでは
-/// supervisor.exe を直接起動するだけでよい。capturer / supervisor が
-/// 同じディレクトリに存在することだけ確認する。
-fn supervisor_launcher_script() -> String {
-	let supervisor = format!("un-motion-supervisor{}", env::consts::EXE_SUFFIX);
-	let capturer = format!("un-motion-capturer{}", env::consts::EXE_SUFFIX);
-	if cfg!(windows) {
-		format!(
-			"@echo off\r\nsetlocal\r\ncd /d \"%~dp0\"\r\nif not exist \"%~dp0{supervisor}\" (\r\n  echo Missing {supervisor}\r\n  exit /b 1\r\n)\r\nif not exist \"%~dp0{capturer}\" (\r\n  echo Missing {capturer}\r\n  exit /b 1\r\n)\r\nstart \"\" \"%~dp0{supervisor}\"\r\n"
-		)
-	} else {
-		format!(
-			"#!/bin/sh\nset -eu\nDIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nif [ ! -x \"$DIR/{supervisor}\" ]; then\n  echo \"Missing $DIR/{supervisor}\" >&2\n  exit 1\nfi\nif [ ! -x \"$DIR/{capturer}\" ]; then\n  echo \"Missing $DIR/{capturer}\" >&2\n  exit 1\nfi\nexec \"$DIR/{supervisor}\"\n"
-		)
-	}
-}
-
-fn copy_release_file(source: &Path, destination: &Path) -> Result<()> {
-	if !source.exists() {
-		bail!("missing release package file: {}", source.display());
-	}
-	if let Some(parent) = destination.parent() {
-		fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
-	}
-	fs::copy(source, destination).with_context(|| format!("failed to copy {} to {}", source.display(), destination.display()))?;
-	Ok(())
-}
-
-fn copy_release_dir(source: &Path, destination: &Path) -> Result<()> {
-	if !source.exists() {
-		bail!("missing release package directory: {}", source.display());
-	}
-	for entry in fs::read_dir(source).with_context(|| format!("failed to read {}", source.display()))? {
-		let entry = entry.with_context(|| format!("failed to read entry under {}", source.display()))?;
-		let source_path = entry.path();
-		let destination_path = destination.join(entry.file_name());
-		let file_type = entry
-			.file_type()
-			.with_context(|| format!("failed to read file type for {}", source_path.display()))?;
-		if file_type.is_dir() {
-			copy_release_dir(&source_path, &destination_path)?;
-		} else if file_type.is_file() {
-			copy_release_file(&source_path, &destination_path)?;
-		}
-	}
-	Ok(())
-}
-
-fn add_dir_to_zip(zip: &mut zip::ZipWriter<File>, options: zip::write::SimpleFileOptions, staging_root: &Path, dir: &Path) -> Result<()> {
-	let mut entries = fs::read_dir(dir)
-		.with_context(|| format!("failed to read {}", dir.display()))?
-		.collect::<std::result::Result<Vec<_>, _>>()
-		.with_context(|| format!("failed to read entries under {}", dir.display()))?;
-	entries.sort_by_key(|entry| entry.path());
-
-	for entry in entries {
-		let path = entry.path();
-		let file_type = entry
-			.file_type()
-			.with_context(|| format!("failed to read file type for {}", path.display()))?;
-		if file_type.is_dir() {
-			add_dir_to_zip(zip, options, staging_root, &path)?;
-		} else if file_type.is_file() {
-			let name = path
-				.strip_prefix(staging_root)
-				.with_context(|| format!("failed to compute package path for {}", path.display()))?;
-			add_file_to_zip(zip, options, &path, &path_slash(name))?;
-		}
-	}
-	Ok(())
-}
-
-fn add_file_to_zip(zip: &mut zip::ZipWriter<File>, options: zip::write::SimpleFileOptions, source: &Path, name: &str) -> Result<()> {
-	let mut file = File::open(source).with_context(|| format!("failed to open {}", source.display()))?;
-	zip.start_file(name.replace('\\', "/"), options)
-		.with_context(|| format!("failed to add {name} to package"))?;
-	let mut buffer = Vec::new();
-	file.read_to_end(&mut buffer)
-		.with_context(|| format!("failed to read {}", source.display()))?;
-	zip.write_all(&buffer)
-		.with_context(|| format!("failed to write {name} to package"))?;
-	Ok(())
-}
-
 fn verify(repo: &Path, args: Vec<OsString>) -> Result<()> {
-	let mut skip_frontend = false;
-	let mut skip_rust = false;
-	for arg in args {
-		match arg.to_string_lossy().as_ref() {
-			"--skip-frontend" => skip_frontend = true,
-			"--skip-rust" => skip_rust = true,
-			"--help" | "-h" => {
-				eprintln!("usage: cargo xtask verify [--skip-frontend] [--skip-rust]");
-				return Ok(());
-			}
-			other => bail!("unexpected verify argument: {other}"),
-		}
+	if let Some(arg) = args.first() {
+		bail!("unexpected verify argument: {}", arg.to_string_lossy());
 	}
-
-	if !skip_frontend {
-		build::build_normal_frontend(repo)?;
-	}
-	if !skip_rust {
-		run(repo, "cargo", ["fmt", "--all", "--", "--check"])?;
-		run(repo, "cargo", ["test", "--workspace"])?;
-	}
-	Ok(())
+	run(repo, "cargo", ["fmt", "--all", "--", "--check"])?;
+	run(repo, "cargo", ["test", "--workspace"])
 }
 
 fn mediapipe(repo: &Path, args: Vec<OsString>) -> Result<()> {
 	let Some(subcommand) = args.first() else {
-		eprintln!(
-			"usage: cargo xtask mediapipe <build-native|native-probe|native-image-pipeline-probe|native-camera-probe|pose-fixtures> [options]"
-		);
+		eprintln!("usage: cargo xtask mediapipe <native-image-pipeline-probe|native-camera-probe|pose-fixtures> [options]");
 		bail!("missing mediapipe subcommand");
 	};
 	let rest = args[1..].to_vec();
 	match subcommand.to_string_lossy().as_ref() {
-		"build-native" | "build" => build_native_mediapipe(repo, rest),
-		"native-probe" | "probe" => {
-			let pass = strip_double_dash(rest);
-			let mut cmd = Command::new("cargo");
-			cmd.current_dir(repo)
-				.arg("run")
-				.arg("-q")
-				.arg("-p")
-				.arg("un-motion-output-vmc")
-				.arg("--bin")
-				.arg("un-motion-native-mediapipe-probe")
-				.arg("--")
-				.args(pass);
-			run_command("mediapipe native-probe", &mut cmd)
-		}
 		"native-image-pipeline-probe" | "image-pipeline-probe" | "pipeline-probe" => {
 			let pass = strip_double_dash(rest);
 			let mut cmd = Command::new("cargo");
@@ -3316,8 +2870,6 @@ fn mediapipe(repo: &Path, args: Vec<OsString>) -> Result<()> {
 		"--help" | "-h" | "help" => {
 			eprintln!(
 				"usage:
-  cargo xtask mediapipe build-native [--media-pipe-root third_party/mediapipe] [--out native/mediapipe/un-motion-mediapipe.dll]
-  cargo xtask mediapipe native-probe -- --image image.png [probe args]
   cargo xtask mediapipe native-image-pipeline-probe -- --image image.png [probe args]
   cargo xtask mediapipe native-camera-probe -- [--list] [--backend nokhwa|directshow] [--device camera] [probe args]
   cargo xtask mediapipe pose-fixtures [--dir tests/pose] [--max-abs-head-pitch 0.25] [probe args]"
@@ -3380,10 +2932,8 @@ fn mediapipe_pose_fixtures(repo: &Path, raw_args: Vec<OsString>) -> Result<()> {
 			"un-motion-native-image-pipeline-probe",
 		],
 	)?;
-	let probe = repo.join(format!(
-		"target/debug/un-motion-native-image-pipeline-probe{}",
-		env::consts::EXE_SUFFIX
-	));
+	let target = env::var_os("CARGO_TARGET_DIR").map_or_else(|| repo.join("target"), |dir| repo.join(dir));
+	let probe = target.join(format!("debug/un-motion-native-image-pipeline-probe{}", env::consts::EXE_SUFFIX));
 	for fixture in fixtures {
 		let image = fixture_dir.join(&fixture.file);
 		let report = run_pose_fixture_probe(repo, &probe, &image, &pass)?;
@@ -3625,9 +3175,6 @@ fn run_pose_fixture_probe(repo: &Path, probe: &Path, image: &Path, pass: &[OsStr
 	cmd.current_dir(repo)
 		.arg("--image")
 		.arg(image)
-		.arg("--running-mode")
-		.arg("video")
-		.arg("--holistic")
 		.args(pass)
 		.stdout(Stdio::piped())
 		.stderr(Stdio::inherit());
@@ -3778,262 +3325,6 @@ fn probe_report_quality_note(report: &serde_json::Value) -> Option<&str> {
 		.find(|note| note.starts_with("mediapipe.quality head="))
 }
 
-#[derive(Debug, Deserialize)]
-struct MediaPipePinFile {
-	mediapipe: MediaPipeRepoPin,
-	model: BTreeMap<String, MediaPipeModelPin>,
-	build: MediaPipeBuildPin,
-}
-
-#[derive(Debug, Deserialize)]
-struct MediaPipeRepoPin {
-	repository: String,
-	tag: String,
-	commit: String,
-	#[allow(dead_code)]
-	license: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct MediaPipeModelPin {
-	url: String,
-	path: PathBuf,
-	#[allow(dead_code)]
-	license: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct MediaPipeBuildPin {
-	bazelisk: BazeliskPin,
-	opencv: Option<OpenCvPin>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BazeliskPin {
-	#[allow(dead_code)]
-	version: String,
-	windows_amd64_url: String,
-	path: PathBuf,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenCvPin {
-	#[allow(dead_code)]
-	version: String,
-	world_version: String,
-	windows_amd64_url: String,
-	installer_path: PathBuf,
-	extract_dir: PathBuf,
-	build_path: PathBuf,
-}
-
-#[derive(Debug)]
-struct PreparedOpenCv {
-	build_path: PathBuf,
-	bin_path: PathBuf,
-	runtime_dll: PathBuf,
-}
-
-#[derive(Debug)]
-struct BuildNativeMediaPipeArgs {
-	pin_file: PathBuf,
-	media_pipe_root: PathBuf,
-	out: PathBuf,
-	jobs: Option<usize>,
-	skip_fetch: bool,
-}
-
-fn build_native_mediapipe(repo: &Path, raw_args: Vec<OsString>) -> Result<()> {
-	let args = parse_build_native_mediapipe_args(raw_args)?;
-	let pin_path = absolutize(repo, &args.pin_file);
-	let pin: MediaPipePinFile =
-		toml::from_str(&fs::read_to_string(&pin_path).with_context(|| format!("failed to read {}", pin_path.display()))?)
-			.with_context(|| format!("failed to parse {}", pin_path.display()))?;
-
-	let media_pipe_root = absolutize(repo, &args.media_pipe_root);
-	let out = absolutize(repo, &args.out);
-	let bazelisk = absolutize(repo, &pin.build.bazelisk.path);
-	let jobs = args.jobs.unwrap_or_else(default_heavy_jobs);
-	let opencv = if cfg!(windows) {
-		Some(ensure_opencv(repo, pin.build.opencv.as_ref(), args.skip_fetch)?)
-	} else {
-		None
-	};
-
-	if !args.skip_fetch {
-		ensure_git_checkout(&media_pipe_root, &pin.mediapipe)?;
-		ensure_bazelisk(&bazelisk, &pin.build.bazelisk)?;
-		for (name, model) in &pin.model {
-			ensure_download(repo, name, &model.url, &absolutize(repo, &model.path))?;
-		}
-	}
-
-	copy_native_bridge(repo, &media_pipe_root)?;
-	patch_mediapipe_sources(repo, &media_pipe_root, opencv.as_ref().map(|opencv| opencv.build_path.as_path()))?;
-	let python_env = prepare_bazel_python(repo)?;
-	let halide_runtime = find_halide_runtime(&media_pipe_root, &bazelisk, &python_env)?;
-	let built = build_mediapipe_dll(
-		repo,
-		&media_pipe_root,
-		&bazelisk,
-		&python_env,
-		halide_runtime.as_deref(),
-		opencv.as_ref().map(|opencv| opencv.bin_path.as_path()),
-		jobs,
-	)?;
-	if let Some(parent) = out.parent() {
-		fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
-	}
-	copy_replacing_file(&built, &out)?;
-	if let (Some(parent), Some(opencv)) = (out.parent(), opencv.as_ref()) {
-		copy_replacing_file(
-			&opencv.runtime_dll,
-			&parent.join(opencv.runtime_dll.file_name().context("OpenCV runtime dll has no file name")?),
-		)?;
-	}
-	eprintln!("wrote {}", out.display());
-	Ok(())
-}
-
-fn parse_build_native_mediapipe_args(raw_args: Vec<OsString>) -> Result<BuildNativeMediaPipeArgs> {
-	let mut args = BuildNativeMediaPipeArgs {
-		pin_file: PathBuf::from("native/mediapipe/mediapipe-pin.toml"),
-		media_pipe_root: PathBuf::from("third_party/mediapipe"),
-		out: PathBuf::from("native/mediapipe/un-motion-mediapipe.dll"),
-		jobs: None,
-		skip_fetch: false,
-	};
-	let mut iter = raw_args.into_iter();
-	while let Some(arg) = iter.next() {
-		match arg.to_string_lossy().as_ref() {
-			"--pin-file" => args.pin_file = PathBuf::from(next_value(&mut iter, "--pin-file")?),
-			"--media-pipe-root" => args.media_pipe_root = PathBuf::from(next_value(&mut iter, "--media-pipe-root")?),
-			"--out" => args.out = PathBuf::from(next_value(&mut iter, "--out")?),
-			"--jobs" => args.jobs = Some(parse_usize(next_value(&mut iter, "--jobs")?, "--jobs")?.max(1)),
-			"--skip-fetch" => args.skip_fetch = true,
-			"--help" | "-h" => {
-				eprintln!(
-					"usage: cargo xtask mediapipe build-native [--pin-file native/mediapipe/mediapipe-pin.toml] [--media-pipe-root third_party/mediapipe] [--out native/mediapipe/un-motion-mediapipe.dll] [--jobs N] [--skip-fetch]"
-				);
-				std::process::exit(0);
-			}
-			other => bail!("unexpected build-native argument: {other}"),
-		}
-	}
-	Ok(args)
-}
-
-fn ensure_git_checkout(destination: &Path, pin: &MediaPipeRepoPin) -> Result<()> {
-	if destination.join(".git").exists() {
-		let mut fetch = Command::new("git");
-		fetch.current_dir(destination).args(["fetch", "--tags", "--prune"]);
-		run_command("git fetch MediaPipe", &mut fetch)?;
-	} else {
-		if let Some(parent) = destination.parent() {
-			fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
-		}
-		let mut clone = Command::new("git");
-		clone.args(["clone", &pin.repository, &destination.display().to_string()]);
-		run_command("git clone MediaPipe", &mut clone)?;
-	}
-
-	let rev = if pin.commit.trim().is_empty() {
-		pin.tag.as_str()
-	} else {
-		pin.commit.as_str()
-	};
-	let mut checkout = Command::new("git");
-	checkout.current_dir(destination).args(["checkout", rev]);
-	run_command(&format!("git checkout {rev}"), &mut checkout)
-}
-
-fn ensure_bazelisk(path: &Path, pin: &BazeliskPin) -> Result<()> {
-	if path.exists() {
-		let mut version = Command::new(path);
-		version.arg("--version");
-		if run_command("bazelisk --version", &mut version).is_ok() {
-			return Ok(());
-		}
-		fs::remove_file(path).with_context(|| format!("failed to remove corrupt {}", path.display()))?;
-	}
-	ensure_download(Path::new("."), "bazelisk", &pin.windows_amd64_url, path)?;
-	let mut version = Command::new(path);
-	version.arg("--version");
-	run_command("bazelisk --version", &mut version)
-}
-
-fn default_heavy_jobs() -> usize {
-	let cores = physical_core_count().unwrap_or_else(|| std::thread::available_parallelism().map(usize::from).unwrap_or(2));
-	(cores / 2).max(1)
-}
-
-fn physical_core_count() -> Option<usize> {
-	#[cfg(windows)]
-	{
-		let output = Command::new("powershell.exe")
-			.args([
-				"-NoProfile",
-				"-Command",
-				"(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum",
-			])
-			.output()
-			.ok()?;
-		if !output.status.success() {
-			return None;
-		}
-		String::from_utf8_lossy(&output.stdout)
-			.lines()
-			.map(str::trim)
-			.find(|line| !line.is_empty())
-			.and_then(|line| line.parse::<usize>().ok())
-			.filter(|cores| *cores > 0)
-	}
-
-	#[cfg(not(windows))]
-	{
-		None
-	}
-}
-
-fn ensure_opencv(repo: &Path, pin: Option<&OpenCvPin>, skip_fetch: bool) -> Result<PreparedOpenCv> {
-	let Some(pin) = pin else {
-		bail!("Windows native MediaPipe build now requires [build.opencv] in native/mediapipe/mediapipe-pin.toml")
-	};
-	let installer = absolutize(repo, &pin.installer_path);
-	let extract_dir = absolutize(repo, &pin.extract_dir);
-	let build_path = absolutize(repo, &pin.build_path);
-	let lib_path = build_path
-		.join("x64")
-		.join("vc15")
-		.join("lib")
-		.join(format!("opencv_world{}.lib", pin.world_version));
-	let bin_path = build_path.join("x64").join("vc15").join("bin");
-	let runtime_dll = bin_path.join(format!("opencv_world{}.dll", pin.world_version));
-
-	if !lib_path.exists() || !runtime_dll.exists() {
-		if skip_fetch {
-			bail!("OpenCV is missing under {}; rerun without --skip-fetch", build_path.display());
-		}
-		ensure_download(repo, "opencv", &pin.windows_amd64_url, &installer)?;
-		fs::create_dir_all(&extract_dir).with_context(|| format!("failed to create {}", extract_dir.display()))?;
-		let mut extract = Command::new(&installer);
-		extract.current_dir(repo).arg(format!("-o{}", extract_dir.display())).arg("-y");
-		run_command("extract OpenCV", &mut extract)?;
-	}
-
-	if !lib_path.exists() {
-		bail!("OpenCV import library was not found at {}", lib_path.display());
-	}
-	if !runtime_dll.exists() {
-		bail!("OpenCV runtime DLL was not found at {}", runtime_dll.display());
-	}
-	Ok(PreparedOpenCv {
-		build_path,
-		bin_path,
-		runtime_dll,
-	})
-}
-
 fn ensure_download(repo: &Path, label: &str, url: &str, out: &Path) -> Result<()> {
 	if out.exists() {
 		return Ok(());
@@ -4041,671 +3332,11 @@ fn ensure_download(repo: &Path, label: &str, url: &str, out: &Path) -> Result<()
 	if let Some(parent) = out.parent() {
 		fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
 	}
-	let mut cmd = Command::new(resolve_tool("curl"));
+	let mut cmd = Command::new("curl");
 	cmd.current_dir(repo).args(["-L", "--fail", "--retry", "3", "-o"]);
 	cmd.arg(out);
 	cmd.arg(url);
 	run_command(&format!("download {label}"), &mut cmd)
-}
-
-#[allow(clippy::permissions_set_readonly_false)]
-fn copy_replacing_file(source: &Path, destination: &Path) -> Result<()> {
-	if destination.exists() {
-		let metadata = fs::metadata(destination).with_context(|| format!("failed to inspect {}", destination.display()))?;
-		let mut permissions = metadata.permissions();
-		if permissions.readonly() {
-			permissions.set_readonly(false);
-			fs::set_permissions(destination, permissions).with_context(|| format!("failed to make {} writable", destination.display()))?;
-		}
-	}
-	fs::copy(source, destination).with_context(|| format!("failed to copy {} to {}", source.display(), destination.display()))?;
-	Ok(())
-}
-
-fn copy_native_bridge(repo: &Path, media_pipe_root: &Path) -> Result<()> {
-	let target = media_pipe_root.join("un-motion");
-	fs::create_dir_all(&target).with_context(|| format!("failed to create {}", target.display()))?;
-	for file in ["BUILD.bazel", "un-motion-mediapipe-backend.cc", "un-motion-mediapipe-ffi.h"] {
-		let source = repo.join("native/mediapipe").join(file);
-		let dest = target.join(file);
-		fs::copy(&source, &dest).with_context(|| format!("failed to copy {} to {}", source.display(), dest.display()))?;
-	}
-	Ok(())
-}
-
-fn patch_mediapipe_sources(repo: &Path, media_pipe_root: &Path, opencv_build_path: Option<&Path>) -> Result<()> {
-	let workspace = media_pipe_root.join("WORKSPACE");
-	let task_runner = media_pipe_root.join("mediapipe/tasks/cc/core/task_runner.cc");
-	let task_runner_build = media_pipe_root.join("mediapipe/tasks/cc/core/BUILD");
-	let base_options_header = media_pipe_root.join("mediapipe/tasks/cc/core/base_options.h");
-	let base_options_cc = media_pipe_root.join("mediapipe/tasks/cc/core/base_options.cc");
-	let dummy_logger = media_pipe_root.join("mediapipe/tasks/cc/core/logging/tasks_dummy_logger.h");
-	let logging_build = media_pipe_root.join("mediapipe/tasks/cc/core/logging/BUILD");
-	let build_config = media_pipe_root.join("mediapipe/framework/port/build_config.bzl");
-	let profiler_resource_util = media_pipe_root.join("mediapipe/framework/profiler/profiler_resource_util_common.cc");
-	let tflite_signature_reader = media_pipe_root.join("mediapipe/util/tflite/tflite_signature_reader.cc");
-	let rectangle_util = media_pipe_root.join("mediapipe/util/rectangle_util.cc");
-	let model_asset_bundle_resources = media_pipe_root.join("mediapipe/tasks/cc/core/model_asset_bundle_resources.cc");
-	let packet_generator_wrapper = media_pipe_root.join("mediapipe/framework/tool/packet_generator_wrapper_calculator.cc");
-	let zip_utils = media_pipe_root.join("mediapipe/tasks/cc/metadata/utils/zip_utils.cc");
-	let status_macros = media_pipe_root.join("mediapipe/framework/deps/status_macros.h");
-	let gpu_service = media_pipe_root.join("mediapipe/gpu/gpu_service.cc");
-	let legacy_calculator_support = media_pipe_root.join("mediapipe/framework/legacy_calculator_support.cc");
-	let api3_calculator_context = media_pipe_root.join("mediapipe/framework/api3/calculator_context.h");
-	let api3_graph = media_pipe_root.join("mediapipe/framework/api3/graph.h");
-	let halide_bzl = media_pipe_root.join("third_party/halide/halide.bzl");
-	let pose_detector_graph = media_pipe_root.join("mediapipe/tasks/cc/vision/pose_detector/pose_detector_graph.cc");
-	let holistic_landmarker_header = media_pipe_root.join("mediapipe/tasks/cc/vision/holistic_landmarker/holistic_landmarker.h");
-	let holistic_landmarker_cc = media_pipe_root.join("mediapipe/tasks/cc/vision/holistic_landmarker/holistic_landmarker.cc");
-	let image_to_tensor_frame_buffer = media_pipe_root.join("mediapipe/calculators/tensor/image_to_tensor_converter_frame_buffer.cc");
-
-	for path in [
-		&workspace,
-		&task_runner,
-		&task_runner_build,
-		&base_options_header,
-		&base_options_cc,
-		&dummy_logger,
-		&logging_build,
-		&build_config,
-		&profiler_resource_util,
-		&tflite_signature_reader,
-		&rectangle_util,
-		&model_asset_bundle_resources,
-		&packet_generator_wrapper,
-		&zip_utils,
-		&status_macros,
-		&gpu_service,
-		&legacy_calculator_support,
-		&api3_calculator_context,
-		&api3_graph,
-		&halide_bzl,
-		&pose_detector_graph,
-		&holistic_landmarker_header,
-		&holistic_landmarker_cc,
-		&image_to_tensor_frame_buffer,
-	] {
-		if !path.exists() {
-			bail!("MediaPipe patch target not found: {}", path.display());
-		}
-	}
-
-	if let Some(opencv_build_path) = opencv_build_path {
-		let bazel_path = bazel_path_string(opencv_build_path);
-		edit_text_file(&workspace, |text| patch_windows_opencv_repository_path(&text, &bazel_path))?;
-	}
-
-	edit_text_file(&task_runner, |text| {
-		text.replace("#include \"mediapipe/util/analytics/mediapipe_logging_enums.pb.h\"\n", "")
-	})?;
-	edit_text_file(&task_runner_build, |text| {
-		text.replace("        \"//mediapipe/util/analytics:mediapipe_logging_enums_cc_proto\",\n", "")
-	})?;
-	edit_text_file(&base_options_header, |text| {
-		text.replace(
-			"  struct CpuOptions {};",
-			"  struct CpuOptions {\n    bool use_xnnpack = false;\n    int xnnpack_num_threads = -1;\n  };",
-		)
-	})?;
-	edit_text_file(&base_options_cc, |text| {
-		text.replace(
-			"  acceleration_proto.mutable_tflite();\n  return acceleration_proto;",
-			"  if (options.use_xnnpack) {\n    auto* xnnpack = acceleration_proto.mutable_xnnpack();\n    if (options.xnnpack_num_threads > 0) {\n      xnnpack->set_num_threads(options.xnnpack_num_threads);\n    }\n  } else {\n    acceleration_proto.mutable_tflite();\n  }\n  return acceleration_proto;",
-		)
-	})?;
-	edit_text_file(&dummy_logger, |text| {
-		text.replace("#include \"mediapipe/tasks/cc/core/logging/logging_client.h\"\n", "")
-	})?;
-	edit_text_file(&logging_build, |text| text.replace("        \":logging_client\",\n", ""))?;
-
-	edit_text_file(&build_config, |mut text| {
-		text = text.replace("load(\"@npm//@bazel/typescript:index.bzl\", \"ts_project\")\n", "");
-		if !text.contains("UNMotion C++ build TS stub") {
-			let stub = r#"
-def ts_project(**kwargs):
-    # UNMotion C++ build TS stub: avoid fetching npm for native-only builds.
-    native.filegroup(
-        name = kwargs["name"],
-        srcs = kwargs.get("srcs", []),
-        visibility = kwargs.get("visibility", None),
-        testonly = kwargs.get("testonly", 0),
-    )
-
-"#;
-			text = text.replace(
-				"load(\n    \"//mediapipe/framework/tool:mediapipe_proto.bzl\",\n    _mediapipe_cc_proto_library = \"mediapipe_cc_proto_library\",\n    _mediapipe_proto_library = \"mediapipe_proto_library\",\n)\n",
-				&format!(
-					"load(\n    \"//mediapipe/framework/tool:mediapipe_proto.bzl\",\n    _mediapipe_cc_proto_library = \"mediapipe_cc_proto_library\",\n    _mediapipe_proto_library = \"mediapipe_proto_library\",\n)\n{stub}"
-				),
-			);
-		}
-		text
-	})?;
-
-	edit_text_file(&profiler_resource_util, |text| {
-		text.replace(
-			"  MP_ASSIGN_OR_RETURN(std::string log_dir, GetLogDirectory());",
-			"  auto log_dir_or = GetLogDirectory();\n  MP_RETURN_IF_ERROR(log_dir_or.status());\n  std::string log_dir = *log_dir_or;",
-		)
-		.replace(
-			"  MP_ASSIGN_OR_RETURN(auto log_dir, GetLogDirectory());",
-			"  auto log_dir_or = GetLogDirectory();\n  MP_RETURN_IF_ERROR(log_dir_or.status());\n  std::string log_dir = *log_dir_or;",
-		)
-	})?;
-	edit_text_file(&tflite_signature_reader, |text| {
-		text.replace(
-			"    MP_ASSIGN_OR_RETURN(\n        SignatureInputOutputTensorNames input_output_tensor_names,\n        GetInputOutputTensorNamesFromTfliteSignature(interpreter,\n                                                     signature_key));",
-			"    auto input_output_tensor_names_or =\n        GetInputOutputTensorNamesFromTfliteSignature(interpreter, signature_key);\n    MP_RETURN_IF_ERROR(input_output_tensor_names_or.status());\n    SignatureInputOutputTensorNames input_output_tensor_names =\n        std::move(*input_output_tensor_names_or);",
-		)
-	})?;
-	edit_text_file(&rectangle_util, |text| {
-		text.replace(
-			"  MP_ASSIGN_OR_RETURN(Rectangle_f new_rectangle, ToRectangle(new_rect));",
-			"  auto new_rectangle_or = ToRectangle(new_rect);\n  MP_RETURN_IF_ERROR(new_rectangle_or.status());\n  Rectangle_f new_rectangle = *new_rectangle_or;",
-		)
-		.replace(
-			"    MP_ASSIGN_OR_RETURN(Rectangle_f existing_rectangle,\n                        ToRectangle(existing_rect));",
-			"    auto existing_rectangle_or = ToRectangle(existing_rect);\n    MP_RETURN_IF_ERROR(existing_rectangle_or.status());\n    Rectangle_f existing_rectangle = *existing_rectangle_or;",
-		)
-	})?;
-	edit_text_file(&model_asset_bundle_resources, |text| {
-		text.replace(
-			"    MP_ASSIGN_OR_RETURN(\n        std::string path_to_resource,\n        mediapipe::PathToResourceAsFile(model_asset_bundle_file_->file_name()));",
-			"    auto path_to_resource_or =\n        mediapipe::PathToResourceAsFile(model_asset_bundle_file_->file_name());\n    MP_RETURN_IF_ERROR(path_to_resource_or.status());\n    std::string path_to_resource = *path_to_resource_or;",
-		)
-		.replace(
-			"  MP_ASSIGN_OR_RETURN(model_asset_bundle_file_handler_,\n                      ExternalFileHandler::CreateFromExternalFile(\n                          model_asset_bundle_file_.get()));",
-			"  auto model_asset_bundle_file_handler_or =\n      ExternalFileHandler::CreateFromExternalFile(model_asset_bundle_file_.get());\n  MP_RETURN_IF_ERROR(model_asset_bundle_file_handler_or.status());\n  model_asset_bundle_file_handler_ = std::move(*model_asset_bundle_file_handler_or);",
-		)
-	})?;
-	edit_text_file(&packet_generator_wrapper, |text| {
-		text.replace(
-			"  MP_ASSIGN_OR_RETURN(auto static_access,\n                      mediapipe::internal::StaticAccessToGeneratorRegistry::\n                          CreateByNameInNamespace(options.package(),\n                                                  options.packet_generator()));",
-			"  auto static_access_or =\n      mediapipe::internal::StaticAccessToGeneratorRegistry::\n          CreateByNameInNamespace(options.package(), options.packet_generator());\n  MP_RETURN_IF_ERROR(static_access_or.status());\n  auto static_access = std::move(*static_access_or);",
-		)
-	})?;
-	edit_text_file(&zip_utils, |text| {
-		text.replace(
-			"      MP_ASSIGN_OR_RETURN(auto zip_file_info, GetCurrentZipFileInfo(zf));",
-			"      auto zip_file_info_or = GetCurrentZipFileInfo(zf);\n      MP_RETURN_IF_ERROR(zip_file_info_or.status());\n      auto zip_file_info = *zip_file_info_or;",
-		)
-	})?;
-	edit_text_file(&status_macros, |text| {
-		text.replace(
-			"MP_STATUS_MACROS_IMPL_UNPARENTHESIZE_IF_PARENTHESIZED(lhs) =           \\\n      std::move(statusor).value()",
-			"lhs = std::move(statusor).value()",
-		)
-		.replace(
-			"MP_STATUS_MACROS_IMPL_UNPARENTHESIZE_IF_PARENTHESIZED(lhs) = \\\n      std::move(statusor).value()",
-			"lhs = std::move(statusor).value()",
-		)
-	})?;
-	edit_text_file(&gpu_service, |text| {
-		text.replace(
-			"const GraphService<GpuResources> kGpuService(",
-			"ABSL_CONST_INIT const GraphService<GpuResources> kGpuService(",
-		)
-	})?;
-	edit_text_file(&legacy_calculator_support, |text| {
-		text.replace(
-			"thread_local CalculatorContext*\n    LegacyCalculatorSupport::Scoped<CalculatorContext>::current_ = nullptr;",
-			"ABSL_CONST_INIT thread_local CalculatorContext*\n    LegacyCalculatorSupport::Scoped<CalculatorContext>::current_ = nullptr;",
-		)
-		.replace(
-			"thread_local CalculatorContract*\n    LegacyCalculatorSupport::Scoped<CalculatorContract>::current_ = nullptr;",
-			"ABSL_CONST_INIT thread_local CalculatorContract*\n    LegacyCalculatorSupport::Scoped<CalculatorContract>::current_ = nullptr;",
-		)
-	})?;
-	edit_text_file(&api3_calculator_context, |text| {
-		text.replace(
-			"template <typename T, int&... DoNotSpecify, typename F>",
-			"template <typename T, typename F>",
-		)
-		.replace(
-			"template <typename T, typename U, typename... Rest, int&... DoNotSpecify,\n          typename F>",
-			"template <typename T, typename U, typename... Rest, typename F>",
-		)
-	})?;
-	edit_text_file(&api3_graph, |mut text| {
-		if !text.contains("template <typename NodeT>\nclass SubgraphContext;") {
-			text = text.replace(
-				"class GenericGraph;",
-				"class GenericGraph;\ntemplate <typename NodeT>\nclass SubgraphContext;",
-			);
-		}
-		text
-	})?;
-	edit_text_file(&halide_bzl, |mut text| {
-		text = text.replace(
-			"    return _common_opts + select({\n        \"//conditions:default\": _posix_opts,\n        \"@mediapipe//mediapipe:windows\": _msvc_opts,\n    })",
-			"    return select({\n        \"//conditions:default\": _common_opts + _posix_opts,\n        \"@mediapipe//mediapipe:windows\": _msvc_opts,\n    })",
-		);
-		if !text.contains("HALIDE_RUNTIME_PATH") {
-			text = text.replace(
-				"        \"HL_LLVM_ARGS\": str(ctx.var.get(\"halide_llvm_args\", \"\")),",
-				"        \"HL_LLVM_ARGS\": str(ctx.var.get(\"halide_llvm_args\", \"\")),\n        \"PATH\": str(ctx.var.get(\"HALIDE_RUNTIME_PATH\", \"\")),",
-			);
-		}
-		text
-	})?;
-	edit_text_file(&pose_detector_graph, |text| {
-		text.replace(
-			"image_to_tensor_options.set_border_mode(\n        mediapipe::ImageToTensorCalculatorOptions::BORDER_REPLICATE);",
-			"image_to_tensor_options.set_border_mode(\n        mediapipe::ImageToTensorCalculatorOptions::BORDER_ZERO);",
-		)
-	})?;
-	edit_text_file(&holistic_landmarker_header, |mut text| {
-		if !text.contains("output_face_landmarks") {
-			text = text.replace(
-				"  // Whether to output face blendshapes classification. Face blendshapes are\n  // used for rendering animations of the face.\n  bool output_face_blendshapes = false;\n\n  // Whether to output segmentation masks.",
-				"  // Whether to output face blendshapes classification. Face blendshapes are\n  // used for rendering animations of the face.\n  bool output_face_blendshapes = false;\n\n  // Whether to output face landmarks.\n  bool output_face_landmarks = true;\n\n  // Whether to output hand landmarks.\n  bool output_hand_landmarks = true;\n\n  // Whether to output hand world landmarks.\n  bool output_hand_world_landmarks = true;\n\n  // Whether to output pose landmarks.\n  bool output_pose_landmarks = true;\n\n  // Whether to output pose world landmarks.\n  bool output_pose_world_landmarks = true;\n\n  // Whether to output segmentation masks.",
-			);
-		}
-		if !text.contains("flow_limiter_enabled") {
-			text = text.replace(
-				"  // Whether to output segmentation masks.\n  bool output_pose_segmentation_masks = false;\n\n  // The user-defined result callback",
-				"  // Whether to output segmentation masks.\n  bool output_pose_segmentation_masks = false;\n\n  // Whether to add FlowLimiterCalculator in live stream mode.\n  bool flow_limiter_enabled = true;\n\n  int flow_limiter_max_in_flight = 1;\n\n  int flow_limiter_max_in_queue = 1;\n\n  // The user-defined result callback",
-			);
-		}
-		text
-	})?;
-	edit_text_file(&holistic_landmarker_cc, |mut text| {
-		text = text
-			.replace(
-				"  if (!packets.at(kFaceLandmarksStreamName).IsEmpty()) {",
-				"  if (packets.count(kFaceLandmarksStreamName) &&\n      !packets.at(kFaceLandmarksStreamName).IsEmpty()) {",
-			)
-			.replace(
-				"  if (!packets.at(kPoseLandmarksStreamName).IsEmpty()) {",
-				"  if (packets.count(kPoseLandmarksStreamName) &&\n      !packets.at(kPoseLandmarksStreamName).IsEmpty()) {",
-			)
-			.replace(
-				"  if (!packets.at(kPoseWorldLandmarksStreamName).IsEmpty()) {",
-				"  if (packets.count(kPoseWorldLandmarksStreamName) &&\n      !packets.at(kPoseWorldLandmarksStreamName).IsEmpty()) {",
-			)
-			.replace(
-				"  if (!packets.at(kLeftHandLandmarksStreamName).IsEmpty()) {",
-				"  if (packets.count(kLeftHandLandmarksStreamName) &&\n      !packets.at(kLeftHandLandmarksStreamName).IsEmpty()) {",
-			)
-			.replace(
-				"  if (!packets.at(kRightHandLandmarksStreamName).IsEmpty()) {",
-				"  if (packets.count(kRightHandLandmarksStreamName) &&\n      !packets.at(kRightHandLandmarksStreamName).IsEmpty()) {",
-			)
-			.replace(
-				"  if (!packets.at(kLeftHandWorldLandmarksStreamName).IsEmpty()) {",
-				"  if (packets.count(kLeftHandWorldLandmarksStreamName) &&\n      !packets.at(kLeftHandWorldLandmarksStreamName).IsEmpty()) {",
-			)
-			.replace(
-				"  if (!packets.at(kRightHandWorldLandmarksStreamName).IsEmpty()) {",
-				"  if (packets.count(kRightHandWorldLandmarksStreamName) &&\n      !packets.at(kRightHandWorldLandmarksStreamName).IsEmpty()) {",
-			);
-		text = text.replace(
-			"CalculatorGraphConfig CreateGraphConfig(\n    std::unique_ptr<HolisticLandmarkerGraphOptionsProto> options,\n    bool enable_flow_limiting) {",
-			"CalculatorGraphConfig CreateGraphConfig(\n    std::unique_ptr<HolisticLandmarkerGraphOptionsProto> options,\n    bool enable_flow_limiting, bool output_face_landmarks,\n    bool output_pose_landmarks, bool output_pose_world_landmarks,\n    bool output_hand_landmarks, bool output_hand_world_landmarks,\n    bool output_pose_segmentation_masks, bool output_face_blendshapes,\n    int flow_limiter_max_in_flight, int flow_limiter_max_in_queue) {",
-		);
-		text = text.replace(
-			"    bool output_hand_landmarks, bool output_hand_world_landmarks,\n    bool output_pose_segmentation_masks, bool output_face_blendshapes) {",
-			"    bool output_hand_landmarks, bool output_hand_world_landmarks,\n    bool output_pose_segmentation_masks, bool output_face_blendshapes,\n    int flow_limiter_max_in_flight, int flow_limiter_max_in_queue) {",
-		);
-		text = text.replace(
-			"  graph.In(kImageTag).SetName(kImageInStreamName);\n  subgraph.Out(kFaceLandmarksTag).SetName(kFaceLandmarksStreamName) >>\n      graph.Out(kFaceLandmarksTag);\n  subgraph.Out(kPoseLandmarksTag).SetName(kPoseLandmarksStreamName) >>\n      graph.Out(kPoseLandmarksTag);\n  subgraph.Out(kPoseWorldLandmarksTag).SetName(kPoseWorldLandmarksStreamName) >>\n      graph.Out(kPoseWorldLandmarksTag);\n  subgraph.Out(kLeftHandLandmarksTag).SetName(kLeftHandLandmarksStreamName) >>\n      graph.Out(kLeftHandLandmarksTag);\n  subgraph.Out(kRightHandLandmarksTag).SetName(kRightHandLandmarksStreamName) >>\n      graph.Out(kRightHandLandmarksTag);\n  subgraph.Out(kLeftHandWorldLandmarksTag)\n          .SetName(kLeftHandWorldLandmarksStreamName) >>\n      graph.Out(kLeftHandWorldLandmarksTag);\n  subgraph.Out(kRightHandWorldLandmarksTag)\n          .SetName(kRightHandWorldLandmarksStreamName) >>\n      graph.Out(kRightHandWorldLandmarksTag);\n  subgraph.Out(kPoseSegmentationMaskTag)\n          .SetName(kPoseSegmentationMaskStreamName) >>\n      graph.Out(kPoseSegmentationMaskTag);\n  subgraph.Out(kFaceBlendshapesTag).SetName(kFaceBlendshapesStreamName) >>\n      graph.Out(kFaceBlendshapesTag);",
-			"  graph.In(kImageTag).SetName(kImageInStreamName);\n  if (output_face_landmarks) {\n    subgraph.Out(kFaceLandmarksTag).SetName(kFaceLandmarksStreamName) >>\n        graph.Out(kFaceLandmarksTag);\n  }\n  if (output_pose_landmarks) {\n    subgraph.Out(kPoseLandmarksTag).SetName(kPoseLandmarksStreamName) >>\n        graph.Out(kPoseLandmarksTag);\n  }\n  if (output_pose_world_landmarks) {\n    subgraph.Out(kPoseWorldLandmarksTag)\n            .SetName(kPoseWorldLandmarksStreamName) >>\n        graph.Out(kPoseWorldLandmarksTag);\n  }\n  if (output_hand_landmarks) {\n    subgraph.Out(kLeftHandLandmarksTag).SetName(kLeftHandLandmarksStreamName) >>\n        graph.Out(kLeftHandLandmarksTag);\n    subgraph.Out(kRightHandLandmarksTag)\n            .SetName(kRightHandLandmarksStreamName) >>\n        graph.Out(kRightHandLandmarksTag);\n  }\n  if (output_hand_world_landmarks) {\n    subgraph.Out(kLeftHandWorldLandmarksTag)\n            .SetName(kLeftHandWorldLandmarksStreamName) >>\n        graph.Out(kLeftHandWorldLandmarksTag);\n    subgraph.Out(kRightHandWorldLandmarksTag)\n            .SetName(kRightHandWorldLandmarksStreamName) >>\n        graph.Out(kRightHandWorldLandmarksTag);\n  }\n  if (output_pose_segmentation_masks) {\n    subgraph.Out(kPoseSegmentationMaskTag)\n            .SetName(kPoseSegmentationMaskStreamName) >>\n        graph.Out(kPoseSegmentationMaskTag);\n  }\n  if (output_face_blendshapes) {\n    subgraph.Out(kFaceBlendshapesTag).SetName(kFaceBlendshapesStreamName) >>\n        graph.Out(kFaceBlendshapesTag);\n  }",
-		);
-		text = text.replace(
-			"          {.config = CreateGraphConfig(\n               std::move(options_proto),\n               options->running_mode == core::RunningMode::LIVE_STREAM),",
-			"          {.config = CreateGraphConfig(\n               std::move(options_proto),\n               options->running_mode == core::RunningMode::LIVE_STREAM &&\n                   options->flow_limiter_enabled,\n               options->output_face_landmarks, options->output_pose_landmarks,\n               options->output_pose_world_landmarks,\n               options->output_hand_landmarks,\n               options->output_hand_world_landmarks,\n               options->output_pose_segmentation_masks,\n               options->output_face_blendshapes,\n               options->flow_limiter_max_in_flight,\n               options->flow_limiter_max_in_queue),",
-		);
-		text = text.replace(
-			"options->running_mode == core::RunningMode::LIVE_STREAM,\n               options->output_face_landmarks, options->output_pose_landmarks,",
-			"options->running_mode == core::RunningMode::LIVE_STREAM &&\n                   options->flow_limiter_enabled,\n               options->output_face_landmarks, options->output_pose_landmarks,",
-		);
-		text = text.replace(
-			"               options->output_pose_segmentation_masks,\n               options->output_face_blendshapes),",
-			"               options->output_pose_segmentation_masks,\n               options->output_face_blendshapes,\n               options->flow_limiter_max_in_flight,\n               options->flow_limiter_max_in_queue),",
-		);
-		text = text.replace(
-			"    return tasks::core::AddFlowLimiterCalculator(graph, subgraph, {kImageTag},\n                                                 kPoseLandmarksTag);",
-			"    return tasks::core::AddFlowLimiterCalculator(graph, subgraph, {kImageTag},\n                                                 kPoseLandmarksTag,\n                                                 flow_limiter_max_in_flight,\n                                                 flow_limiter_max_in_queue);",
-		);
-		text
-	})?;
-	copy_replacing_file(
-		&repo.join("native/mediapipe/patches/image_to_tensor_converter_frame_buffer.cc"),
-		&image_to_tensor_frame_buffer,
-	)?;
-	eprintln!("applied UNMotion MediaPipe vendor patches in {}", media_pipe_root.display());
-	Ok(())
-}
-
-fn edit_text_file(path: &Path, edit: impl FnOnce(String) -> String) -> Result<()> {
-	let original = fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-	let normalized = original.replace("\r\n", "\n");
-	let edited = edit(normalized);
-	if edited != original {
-		fs::write(path, edited).with_context(|| format!("failed to write {}", path.display()))?;
-	}
-	Ok(())
-}
-
-#[derive(Debug)]
-struct BazelPythonEnv {
-	path: OsString,
-	bazel_sh: Option<OsString>,
-}
-
-fn prepare_bazel_python(repo: &Path) -> Result<BazelPythonEnv> {
-	let python = find_python()?;
-	let shim_dir = repo.join("tools/python3-shim");
-	fs::create_dir_all(&shim_dir).with_context(|| format!("failed to create {}", shim_dir.display()))?;
-	let shim = format!("@echo off\r\n\"{}\" %*\r\n", python.display());
-	fs::write(shim_dir.join("python.bat"), &shim)?;
-	fs::write(shim_dir.join("python3.bat"), &shim)?;
-	for stale in ["python.exe", "python3.exe"] {
-		let stale = shim_dir.join(stale);
-		if stale.exists() {
-			let _ = fs::remove_file(stale);
-		}
-	}
-
-	let old_path = std::env::var_os("PATH").unwrap_or_default();
-	let python_parent = python.parent().map(Path::to_path_buf).unwrap_or_default();
-	let mut path = OsString::new();
-	path.push(&shim_dir);
-	path.push(if cfg!(windows) { ";" } else { ":" });
-	path.push(&python_parent);
-	path.push(if cfg!(windows) { ";" } else { ":" });
-	path.push(old_path);
-
-	let bazel_sh = PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
-	Ok(BazelPythonEnv {
-		path,
-		bazel_sh: bazel_sh.exists().then(|| bazel_sh.into_os_string()),
-	})
-}
-
-fn find_python() -> Result<PathBuf> {
-	if let Some(path) = std::env::var_os("PYTHON").map(PathBuf::from).filter(|path| path.exists()) {
-		return Ok(path);
-	}
-	let bundled = std::env::var_os("USERPROFILE")
-		.map(PathBuf::from)
-		.map(|home| home.join(".cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe"));
-	if let Some(path) = bundled.filter(|path| path.exists()) {
-		return Ok(path);
-	}
-	let mut cmd = Command::new(if cfg!(windows) { "where" } else { "which" });
-	cmd.arg("python");
-	let output = cmd.output().context("failed to locate python")?;
-	if output.status.success()
-		&& let Some(first) = String::from_utf8_lossy(&output.stdout).lines().next()
-	{
-		let path = PathBuf::from(first.trim());
-		if path.exists() {
-			return Ok(path);
-		}
-	}
-	bail!("could not find a runnable Python executable for Bazel")
-}
-
-fn find_halide_runtime(media_pipe_root: &Path, bazelisk: &Path, python_env: &BazelPythonEnv) -> Result<Option<PathBuf>> {
-	if !cfg!(windows) {
-		return Ok(None);
-	}
-	let mut cmd = Command::new(bazelisk);
-	cmd.current_dir(media_pipe_root)
-		.env("PATH", &python_env.path)
-		.args(["info", "output_base"]);
-	if let Some(bazel_sh) = &python_env.bazel_sh {
-		cmd.env("BAZEL_SH", bazel_sh);
-	}
-	let output = cmd.output().context("failed to query Bazel output_base")?;
-	if !output.status.success() {
-		return Ok(None);
-	}
-	let stdout = String::from_utf8_lossy(&output.stdout);
-	let Some(output_base) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) else {
-		return Ok(None);
-	};
-	Ok(halide_runtime_in_output_base(Path::new(output_base)))
-}
-
-fn halide_runtime_in_output_base(output_base: &Path) -> Option<PathBuf> {
-	let runtime = output_base.join("external/windows_halide/bin/Release");
-	runtime.join("Halide.dll").is_file().then_some(runtime)
-}
-
-fn find_file_recursive(root: &Path, file_name: &str) -> Result<Vec<PathBuf>> {
-	let mut out = Vec::new();
-	let mut stack = vec![root.to_path_buf()];
-	while let Some(dir) = stack.pop() {
-		let Ok(entries) = fs::read_dir(&dir) else {
-			continue;
-		};
-		for entry in entries {
-			let entry = entry?;
-			let path = entry.path();
-			if path.is_dir() {
-				stack.push(path);
-			} else if path.file_name().and_then(|name| name.to_str()) == Some(file_name) {
-				out.push(path);
-			}
-		}
-	}
-	Ok(out)
-}
-
-fn build_mediapipe_dll(
-	repo: &Path,
-	media_pipe_root: &Path,
-	bazelisk: &Path,
-	python_env: &BazelPythonEnv,
-	halide_runtime: Option<&Path>,
-	opencv_bin_path: Option<&Path>,
-	jobs: usize,
-) -> Result<PathBuf> {
-	let action_path = opencv_bin_path
-		.map(|opencv_bin_path| prepend_env_path(opencv_bin_path, &python_env.path))
-		.unwrap_or_else(|| python_env.path.clone());
-	prime_bazel_mediapipe_external_repositories(media_pipe_root, bazelisk, python_env, halide_runtime, &action_path, jobs)?;
-	patch_bazel_windows_external_repositories()?;
-	let mut cmd = Command::new(bazelisk);
-	cmd.current_dir(media_pipe_root)
-		.env("PATH", &action_path)
-		.args(["build", "-c", "opt"])
-		.arg(format!("--jobs={jobs}"))
-		.arg(format!("--local_cpu_resources={jobs}"))
-		.arg(format!("--action_env=PATH={}", action_path.to_string_lossy()))
-		.args(["--conlyopt=/std:c11", "--conlyopt=/experimental:c11atomics"])
-		.arg(format!(
-			"--define=HALIDE_RUNTIME_PATH={}",
-			halide_runtime.map(|path| path.display().to_string()).unwrap_or_default()
-		))
-		.args([
-			"--define=MEDIAPIPE_DISABLE_GPU=1",
-			"--define=MEDIAPIPE_ENABLE_HALIDE=1",
-			"//un-motion:un-motion-mediapipe.dll",
-		]);
-	if let Some(bazel_sh) = &python_env.bazel_sh {
-		cmd.env("BAZEL_SH", bazel_sh);
-	}
-	run_command(&format!("bazel build //un-motion:un-motion-mediapipe.dll --jobs={jobs}"), &mut cmd)?;
-
-	let built = media_pipe_root.join("bazel-bin/un-motion/un-motion-mediapipe.dll");
-	if !built.exists() {
-		bail!("Bazel build completed but DLL was not found at {}", built.display());
-	}
-	let _ = repo;
-	Ok(built)
-}
-
-fn patch_windows_opencv_repository_path(text: &str, bazel_path: &str) -> String {
-	let mut output = String::with_capacity(text.len() + bazel_path.len());
-	let mut in_windows_opencv = false;
-	for line in text.lines() {
-		let trimmed = line.trim();
-		if trimmed == "name = \"windows_opencv\"," {
-			in_windows_opencv = true;
-			output.push_str(line);
-		} else if in_windows_opencv && trimmed.starts_with("path = ") {
-			let indent = line.chars().take_while(|ch| ch.is_whitespace()).collect::<String>();
-			output.push_str(&format!("{indent}path = \"{bazel_path}\","));
-			in_windows_opencv = false;
-		} else {
-			output.push_str(line);
-		}
-		output.push('\n');
-	}
-	output
-}
-
-fn prime_bazel_mediapipe_external_repositories(
-	media_pipe_root: &Path,
-	bazelisk: &Path,
-	python_env: &BazelPythonEnv,
-	halide_runtime: Option<&Path>,
-	action_path: &OsString,
-	jobs: usize,
-) -> Result<()> {
-	if !cfg!(windows) {
-		return Ok(());
-	}
-	let mut cmd = Command::new(bazelisk);
-	cmd.current_dir(media_pipe_root)
-		.env("PATH", action_path)
-		.args(["fetch", "-c", "opt"])
-		.arg(format!("--jobs={jobs}"))
-		.arg(format!("--local_cpu_resources={jobs}"))
-		.arg(format!("--action_env=PATH={}", action_path.to_string_lossy()))
-		.args(["--conlyopt=/std:c11", "--conlyopt=/experimental:c11atomics"])
-		.arg(format!(
-			"--define=HALIDE_RUNTIME_PATH={}",
-			halide_runtime.map(|path| path.display().to_string()).unwrap_or_default()
-		))
-		.args([
-			"--define=MEDIAPIPE_DISABLE_GPU=1",
-			"--define=MEDIAPIPE_ENABLE_HALIDE=1",
-			"//un-motion:un-motion-mediapipe.dll",
-		]);
-	if let Some(bazel_sh) = &python_env.bazel_sh {
-		cmd.env("BAZEL_SH", bazel_sh);
-	}
-	let _ = run_command("bazel fetch //un-motion:un-motion-mediapipe.dll", &mut cmd);
-	Ok(())
-}
-
-fn patch_bazel_windows_external_repositories() -> Result<()> {
-	if !cfg!(windows) {
-		return Ok(());
-	}
-	let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
-		return Ok(());
-	};
-	let bazel_root = home.join("_bazel_the");
-	if !bazel_root.exists() {
-		return Ok(());
-	}
-	for script in find_file_recursive(&bazel_root, "overlay_directories.py")? {
-		patch_llvm_overlay_script(&script)?;
-	}
-	for source in find_file_recursive(&bazel_root, "stablehlo_reduce_window.cc")? {
-		patch_stablehlo_reduce_window_for_msvc(&source)?;
-	}
-	Ok(())
-}
-
-fn patch_llvm_overlay_script(path: &Path) -> Result<()> {
-	let Ok(text) = fs::read_to_string(path) else {
-		return Ok(());
-	};
-	if !text.contains("def _symlink_abs(from_path, to_path):")
-		|| text.contains("def _flush_unmotion_junctions():")
-		|| text.contains("def _flush_junctions():")
-	{
-		return Ok(());
-	}
-	if text.contains("_flush_unmotion_junctions()") && !text.contains("def _flush_unmotion_junctions():") {
-		let patched = text.replace("    _flush_unmotion_junctions()\n", "");
-		fs::write(path, patched).with_context(|| format!("failed to patch {}", path.display()))?;
-		return Ok(());
-	}
-	let mut patched = text.clone();
-	if !patched.contains("import subprocess\n") {
-		patched = patched.replace("import shutil\n", "import shutil\nimport subprocess\n");
-	}
-	if !patched.contains("import tempfile\n") {
-		patched = patched.replace("import sys\n", "import sys\nimport tempfile\n");
-	}
-	patched = patched.replace(
-		"def _symlink_abs(from_path, to_path):\n    os.symlink(os.path.abspath(from_path), os.path.abspath(to_path))\n",
-		r#" _UNMOTION_JUNCTIONS = []
-
-
-def _symlink_abs(from_path, to_path):
-    from_path = os.path.abspath(from_path)
-    to_path = os.path.abspath(to_path)
-    try:
-        os.symlink(from_path, to_path)
-        return
-    except OSError as e:
-        if getattr(e, "winerror", None) != 1314:
-            raise
-    if os.path.isdir(from_path):
-        _UNMOTION_JUNCTIONS.append((from_path, to_path))
-    else:
-        try:
-            os.link(from_path, to_path)
-        except OSError:
-            shutil.copy2(from_path, to_path)
-
-
-def _flush_unmotion_junctions():
-    if not _UNMOTION_JUNCTIONS:
-        return
-    fd, path = tempfile.mkstemp(suffix=".cmd", text=True)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("@echo off\n")
-        for from_path, to_path in _UNMOTION_JUNCTIONS:
-            f.write('mklink /J "{}" "{}" >NUL\n'.format(to_path, from_path))
-            f.write("if errorlevel 1 exit /b %errorlevel%\n")
-    try:
-        subprocess.check_call(["cmd", "/c", path])
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-"#
-		.trim_start(),
-	);
-	if !patched.contains("_flush_unmotion_junctions()\n") {
-		patched = patched.replace(
-			"                _symlink_abs(\n                    os.path.join(args.src, relpath), os.path.join(args.target, relpath)\n                )\n",
-			"                _symlink_abs(\n                    os.path.join(args.src, relpath), os.path.join(args.target, relpath)\n                )\n    _flush_unmotion_junctions()\n",
-		);
-	}
-	if patched != text {
-		fs::write(path, patched).with_context(|| format!("failed to patch {}", path.display()))?;
-	}
-	Ok(())
-}
-
-fn patch_stablehlo_reduce_window_for_msvc(path: &Path) -> Result<()> {
-	let Ok(text) = fs::read_to_string(path) else {
-		return Ok(());
-	};
-	if !text.contains("For instance: the following window has a [2, 2] shape and [2, 3] dilations.") {
-		return Ok(());
-	}
-	let start = text.find("// For instance:").unwrap();
-	let Some(relative_end) = text[start..].find("template <class Op, class Type>") else {
-		return Ok(());
-	};
-	let end = start + relative_end;
-	let mut patched = String::with_capacity(text.len());
-	patched.push_str(&text[..start]);
-	patched.push_str(&text[end..]);
-	fs::write(path, patched).with_context(|| format!("failed to patch {}", path.display()))?;
-	Ok(())
 }
 
 fn image_command(repo: &Path, args: Vec<OsString>) -> Result<()> {
@@ -6492,7 +5123,7 @@ fn unmf_stability_report(repo: &Path, raw_args: Vec<OsString>) -> Result<()> {
 	let args = parse_unmf_stability_args(raw_args)?;
 	let strategy = ZenohTopicStrategy::new(args.base_key_expr.clone(), args.topic_mode);
 	let subscribe_key_expr = strategy.subscribe_key_expr();
-	let mut backend = ZenohSubscriberBackend::open_default().context("UNMF/Z stability Zenoh open failed")?;
+	let mut backend = unmf_capture::open_receiver()?;
 	let subscriber = Subscriber::declare(&mut backend, strategy)
 		.with_context(|| format!("UNMF/Z stability subscribe failed on {subscribe_key_expr}"))?;
 	let report = collect_unmf_stability_report(
@@ -7549,18 +6180,6 @@ fn absolutize(base: &Path, path: &Path) -> PathBuf {
 	if path.is_absolute() { path.to_path_buf() } else { base.join(path) }
 }
 
-fn bazel_path_string(path: &Path) -> String {
-	path.to_string_lossy().replace('\\', "/")
-}
-
-fn prepend_env_path(prefix: &Path, base: &OsString) -> OsString {
-	let mut path = OsString::new();
-	path.push(prefix);
-	path.push(if cfg!(windows) { ";" } else { ":" });
-	path.push(base);
-	path
-}
-
 fn strip_double_dash(args: Vec<OsString>) -> Vec<OsString> {
 	if args.first().is_some_and(|arg| arg == "--") {
 		args[1..].to_vec()
@@ -7570,7 +6189,7 @@ fn strip_double_dash(args: Vec<OsString>) -> Vec<OsString> {
 }
 
 fn run<const N: usize>(cwd: impl AsRef<Path>, program: &str, args: [&str; N]) -> Result<()> {
-	let mut cmd = Command::new(resolve_tool(program));
+	let mut cmd = Command::new(program);
 	cmd.current_dir(cwd.as_ref()).args(args);
 	run_command(&format!("{} {}", program, args.join(" ")), &mut cmd)
 }
@@ -7585,18 +6204,6 @@ fn run_command(label: &str, cmd: &mut Command) -> Result<()> {
 		bail!("{label} failed with {status}");
 	}
 	Ok(())
-}
-
-fn resolve_tool(program: &str) -> OsString {
-	if cfg!(windows) {
-		match program {
-			"npm" => OsString::from("npm.cmd"),
-			"npx" => OsString::from("npx.cmd"),
-			_ => OsString::from(program),
-		}
-	} else {
-		OsString::from(program)
-	}
 }
 
 fn repo_root() -> Result<PathBuf> {
@@ -7615,7 +6222,6 @@ fn print_usage() {
   cargo xtask check
   cargo xtask test
   cargo xtask build [--release]
-  cargo xtask frontend build
   cargo xtask core smoke
   cargo xtask core lifecycle-smoke
   cargo xtask core vmc-smoke
@@ -7624,16 +6230,15 @@ fn print_usage() {
   cargo xtask core external-vmc-stability --listen 127.0.0.1:39560 --duration-ms 5000 [--output report.json]
   cargo xtask core external-vmc-compare --listen 127.0.0.1:39560 --duration-ms 5000 [--label wmc]
   cargo xtask core external-ifacialmocap-smoke --listen 192.0.2.20:49983 --target 127.0.0.1:39551 --observe 127.0.0.1:39571
-  cargo xtask make-release-package [--version 1.2.3.beta-1] [--output-dir release-packages] [--skip-build] [--keep-staging]
+  cargo xtask make-unpm-package --manager-zip UNPM.zip --version 1.2.3
   cargo xtask license-report [--output target/license-report/THIRD_PARTY_DEPENDENCIES.md]
-  cargo xtask verify [--skip-frontend] [--skip-rust]
+  cargo xtask verify
   cargo xtask run-capturer --profile Dev1 [--profile-root PATH] [--release] [--log FILTER] [-- capturer args]
   cargo xtask research penn-action prepare
   cargo xtask research penn-action summary
   cargo xtask research penn-action desktop-config --sequence 0001
   cargo xtask research ffmpeg prepare
   cargo xtask image resize --input in.png --output out.png --width 320 --height 240
-  cargo xtask mediapipe native-probe -- --image image.png [probe args]
   cargo xtask mediapipe native-camera-probe -- [--list] [--device camera]
   cargo xtask vmc capture-frame --addr 127.0.0.1:39551 [--collect-ms 25] [--label warudo-sample]
   cargo xtask vmc stability --addr 127.0.0.1:39551 --duration-ms 5000 [--output report.json]
@@ -7644,93 +6249,12 @@ fn print_usage() {
 
 #[cfg(test)]
 mod tests {
-	#[test]
-	fn release_package_selects_one_explicit_build_directory() {
-		let args = parse_make_release_package_args(vec![
-			"--target-dir".into(),
-			"target/candidate with spaces".into(),
-			"--skip-build".into(),
-		])
-		.unwrap();
-		assert_eq!(args.target_dir, PathBuf::from("target/candidate with spaces"));
-		assert!(args.skip_build);
-		assert_eq!(parse_make_release_package_args(vec![]).unwrap().target_dir, PathBuf::from("target"));
-		assert!(parse_make_release_package_args(vec!["--target-dir".into()]).is_err());
-	}
-	#[test]
-	fn release_docs_are_archived_and_missing_doc_fails() {
-		let root = tempfile::tempdir().unwrap();
-		let source = root.path().join("source");
-		let staging = root.path().join("package");
-		for relative in RELEASE_PACKAGE_DOCS {
-			let file = source.join(relative);
-			std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-			std::fs::write(file, relative.as_bytes()).unwrap();
-		}
-		stage_release_docs(&source, &staging).unwrap();
-		let output = root.path().join("release.zip");
-		create_release_archive(root.path(), &staging, &output).unwrap();
-		let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
-		for relative in RELEASE_PACKAGE_DOCS {
-			let mut text = String::new();
-			std::io::Read::read_to_string(&mut archive.by_name(&format!("package/{relative}")).unwrap(), &mut text).unwrap();
-			assert_eq!(text, *relative);
-		}
-		std::fs::remove_file(source.join(RELEASE_PACKAGE_DOCS[0])).unwrap();
-		assert!(stage_release_docs(&source, &staging).is_err());
-	}
-
-	#[test]
-	fn release_archive_failure_preserves_previous_zip() {
-		let root = tempfile::tempdir().unwrap();
-		let output = root.path().join("release.zip");
-		std::fs::write(&output, b"previous package").unwrap();
-		let staging = root.path().join("package");
-		assert!(super::create_release_archive(root.path(), &staging, &output).is_err());
-		assert_eq!(std::fs::read(&output).unwrap(), b"previous package");
-		std::fs::create_dir(&staging).unwrap();
-		std::fs::write(staging.join("README.txt"), b"new package").unwrap();
-		#[cfg(windows)]
-		{
-			use std::os::windows::fs::OpenOptionsExt;
-			let locked = std::fs::OpenOptions::new()
-				.read(true)
-				.share_mode(0)
-				.open(staging.join("README.txt"))
-				.unwrap();
-			assert!(super::create_release_archive(root.path(), &staging, &output).is_err());
-			assert_eq!(std::fs::read(&output).unwrap(), b"previous package");
-			drop(locked);
-		}
-		super::create_release_archive(root.path(), &staging, &output).unwrap();
-		let mut archive = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
-		let mut text = String::new();
-		std::io::Read::read_to_string(&mut archive.by_name("package/README.txt").unwrap(), &mut text).unwrap();
-		assert_eq!(text, "new package");
-	}
 	use super::*;
 
 	#[test]
 	fn parse_rgba_accepts_rgb_and_rgba_hex() {
 		assert_eq!(parse_rgba("112233").unwrap(), Rgba([0x11, 0x22, 0x33, 0xff]));
 		assert_eq!(parse_rgba("#11223344").unwrap(), Rgba([0x11, 0x22, 0x33, 0x44]));
-	}
-
-	#[test]
-	fn halide_runtime_is_resolved_only_from_the_selected_output_base() {
-		let root = env::temp_dir().join(format!("unmotion-xtask-halide-test-{}", now_unix_ms()));
-		let selected = root.join("selected");
-		let other = root.join("other");
-		let selected_runtime = selected.join("external/windows_halide/bin/Release");
-		let other_runtime = other.join("external/windows_halide/bin/Release");
-		fs::create_dir_all(&selected_runtime).expect("selected runtime");
-		fs::create_dir_all(&other_runtime).expect("other runtime");
-		fs::write(selected_runtime.join("Halide.dll"), b"selected").expect("selected dll");
-		fs::write(other_runtime.join("Halide.dll"), b"other").expect("other dll");
-
-		assert_eq!(halide_runtime_in_output_base(&selected), Some(selected_runtime));
-		assert_eq!(halide_runtime_in_output_base(&root.join("missing")), None);
-		fs::remove_dir_all(root).expect("cleanup");
 	}
 
 	#[test]
@@ -7783,18 +6307,6 @@ mod tests {
 		assert_eq!(profile.name, "Dev1");
 
 		fs::remove_dir_all(root).unwrap();
-	}
-
-	#[test]
-	fn package_file_version_normalizes_prerelease_dot() {
-		assert_eq!(package_file_version("1.2.3.beta-1").unwrap(), "1.2.3-beta-1");
-		assert_eq!(package_file_version("1.2.3.rc-2").unwrap(), "1.2.3-rc-2");
-	}
-
-	#[test]
-	fn package_file_version_rejects_unsafe_characters() {
-		assert!(package_file_version("1.2.3/beta-1").is_err());
-		assert!(package_file_version("").is_err());
 	}
 
 	#[test]
@@ -7909,39 +6421,6 @@ mod tests {
 	}
 
 	#[test]
-	fn release_artifact_lists_use_runtime_relative_paths() {
-		let repo = repo_root().unwrap();
-		let native = release_native_artifacts(&repo).unwrap();
-		let models = release_model_artifacts(&repo).unwrap();
-		assert!(native.iter().any(|artifact| artifact.package_path == "un-motion-mediapipe.dll"));
-		assert!(native.iter().any(|artifact| artifact.package_path == "opencv_world3410.dll"));
-		assert!(
-			models
-				.iter()
-				.any(|artifact| artifact.package_path == "models/holistic_landmarker.task")
-		);
-	}
-
-	#[test]
-	fn release_manifest_lists_all_packaged_executables() {
-		let manifest = release_package_manifest("un-motion-0.1.0", "0.1.0", &[], &[]);
-		assert!(manifest.contains(&format!("launcher: {}", supervisor_launcher_name())));
-		assert!(manifest.contains(&format!("core_executable: un-motion-core{}", env::consts::EXE_SUFFIX)));
-		assert!(manifest.contains(&format!("supervisor_executable: un-motion-supervisor{}", env::consts::EXE_SUFFIX,)));
-		assert!(manifest.contains(&format!("capturer_executable: un-motion-capturer{}", env::consts::EXE_SUFFIX,)));
-	}
-
-	#[test]
-	fn supervisor_launcher_invokes_supervisor_exe_and_checks_capturer() {
-		let launcher = supervisor_launcher_script();
-		assert!(launcher.contains(&format!("un-motion-supervisor{}", env::consts::EXE_SUFFIX)));
-		assert!(launcher.contains(&format!("un-motion-capturer{}", env::consts::EXE_SUFFIX)));
-		if cfg!(windows) {
-			assert!(launcher.contains("start \"\""));
-		}
-	}
-
-	#[test]
 	fn parse_vmc_frame_capture_args_defaults_to_un_motion_debug_port() {
 		let args = parse_vmc_frame_capture_args(Vec::new()).unwrap();
 		assert_eq!(args.listen_addr, "127.0.0.1:39551");
@@ -8046,40 +6525,6 @@ mod tests {
 		assert_eq!(part, "left_hand");
 		assert!((score - 0.7).abs() < f32::EPSILON);
 		assert_eq!(reason, "hand_ik");
-	}
-
-	#[test]
-	fn patch_windows_opencv_repository_path_rewrites_existing_path() {
-		let workspace = r#"new_local_repository(
-    name = "windows_opencv",
-    build_file = "@//third_party:opencv_windows.BUILD",
-    path = "C:/work/UNMotion/third_party/opencv/opencv/build",
-)
-"#;
-		let patched = patch_windows_opencv_repository_path(workspace, "C:/work/un-motion/third_party/opencv/opencv/build");
-
-		assert!(patched.contains(r#"path = "C:/work/un-motion/third_party/opencv/opencv/build","#));
-		assert!(!patched.contains("UNMotion/third_party"));
-	}
-
-	#[test]
-	fn patch_stablehlo_reduce_window_removes_unicode_ascii_art_comment() {
-		let root = env::temp_dir().join(format!("unmotion-xtask-stablehlo-test-{}", now_unix_ms()));
-		fs::create_dir_all(&root).unwrap();
-		let path = root.join("stablehlo_reduce_window.cc");
-		fs::write(
-			&path,
-			"// before\n// For instance: the following window has a [2, 2] shape and [2, 3] dilations.\n//\n// ┌────┐\ntemplate <class Op, class Type>\nvoid f() {}\n",
-		)
-		.unwrap();
-
-		patch_stablehlo_reduce_window_for_msvc(&path).unwrap();
-		let patched = fs::read_to_string(&path).unwrap();
-		let _ = fs::remove_dir_all(&root);
-
-		assert!(patched.contains("template <class Op, class Type>"));
-		assert!(!patched.contains("For instance:"));
-		assert!(!patched.contains("┌"));
 	}
 
 	#[test]

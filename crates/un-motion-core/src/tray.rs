@@ -9,20 +9,20 @@ use crate::{CoreApiConfig, CoreControlState, run_api_server};
 ///
 /// Capturer 側は:
 /// - tooltip = "UN Motion Capturer (PID xxxxx)"
-/// - open_menu_label = "Open Supervisor Console"
+/// - open_menu_label = "Open U.N. Motion"
 /// - exit_menu_label = "Exit Capturer (PID xxxxx)"
-/// - open_exe = `un-motion-supervisor.exe`
+/// - open_exe = `un-motion.exe`
 ///
-/// として使うことで「Supervisor を閉じても Capturer は tray から見える / 終了できる」
+/// として使うことで「アプリの窓を閉じても Capturer は tray から見える / 終了できる」
 /// 運用に対応する。
 #[derive(Clone, Debug, Default)]
 pub struct TrayOptions {
 	/// マウスホバー時に表示する tooltip 文字列。
 	pub tooltip: Option<String>,
-	/// "Open ..." メニューから起動する exe path (Supervisor など)。`None` の場合は
+	/// "Open ..." メニューから起動する exe path (アプリの窓)。`None` の場合は
 	/// メニュー項目は無効化される。
 	pub open_exe: Option<PathBuf>,
-	/// "Open ..." メニューに表示するラベル。`None` の場合は既定 ("Open Supervisor Console")。
+	/// "Open ..." メニューに表示するラベル。`None` の場合は既定 ("Open U.N. Motion")。
 	pub open_menu_label: Option<String>,
 	/// "Exit ..." メニューに表示するラベル。`None` の場合は既定 ("Exit UNMotion Core")。
 	pub exit_menu_label: Option<String>,
@@ -43,10 +43,7 @@ pub fn run_core_with_tray(_config: CoreApiConfig, _state: CoreControlState, _opt
 #[cfg(target_os = "windows")]
 mod windows_tray {
 	use std::net::{SocketAddr, TcpStream};
-	use std::os::windows::io::AsRawHandle;
 	use std::path::Path;
-	use std::process::Child;
-	use std::rc::Rc;
 	use std::thread;
 	use std::time::{Duration, Instant};
 
@@ -55,13 +52,6 @@ mod windows_tray {
 	use tray_icon::{
 		Icon, TrayIconBuilder, TrayIconEvent,
 		menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
-	};
-	use windows::Win32::{
-		Foundation::{CloseHandle, HANDLE},
-		System::JobObjects::{
-			AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-			JobObjectExtendedLimitInformation, SetInformationJobObject,
-		},
 	};
 
 	use super::*;
@@ -79,15 +69,11 @@ mod windows_tray {
 		config.validate()?;
 		let open_exe = options.open_exe.clone();
 		let bind_addr = config.bind_addr;
-		let open_job = Rc::new(OpenProcessJob::new()?);
 		let tooltip = options.tooltip.clone().unwrap_or_else(|| "UNMotion Core".to_string());
-		let open_label = options
-			.open_menu_label
-			.clone()
-			.unwrap_or_else(|| "Open Supervisor Console".to_string());
+		let open_label = options.open_menu_label.clone().unwrap_or_else(|| "Open U.N. Motion".to_string());
 		let exit_label = options.exit_menu_label.clone().unwrap_or_else(|| "Exit UNMotion Core".to_string());
 		let open_on_startup = options.open_on_startup.unwrap_or(false);
-		spawn_api_server(config, state);
+		spawn_api_server(config, state.clone());
 
 		let event_loop = EventLoopBuilder::<TrayEvent>::with_user_event().build();
 		let proxy = event_loop.create_proxy();
@@ -114,7 +100,7 @@ mod windows_tray {
 			.build()?;
 		if open_on_startup {
 			wait_for_api(bind_addr, Duration::from_secs(3));
-			launch_open_exe_if_configured(open_exe.as_deref(), &open_job);
+			launch_open_exe_if_configured(open_exe.as_deref());
 		}
 
 		let open_id = MenuId::new(OPEN_MENU_ID);
@@ -124,13 +110,15 @@ mod windows_tray {
 			*control_flow = ControlFlow::Wait;
 			match event {
 				Event::UserEvent(TrayEvent::Menu(event)) if event.id == open_id => {
-					launch_open_exe_if_configured(open_exe.as_deref(), &open_job);
+					launch_open_exe_if_configured(open_exe.as_deref());
 				}
 				Event::UserEvent(TrayEvent::Menu(event)) if event.id == exit_id => {
+					// カメラの設定を元へ戻し、録画を書き終えてから終わる。
+					actix_web::rt::System::new().block_on(crate::server::stop_before_exit(&state));
 					*control_flow = ControlFlow::Exit;
 				}
 				Event::UserEvent(TrayEvent::Tray(TrayIconEvent::DoubleClick { .. })) => {
-					launch_open_exe_if_configured(open_exe.as_deref(), &open_job);
+					launch_open_exe_if_configured(open_exe.as_deref());
 				}
 				_ => {}
 			}
@@ -147,58 +135,15 @@ mod windows_tray {
 		});
 	}
 
-	fn launch_open_exe_if_configured(open_exe: Option<&Path>, open_job: &OpenProcessJob) {
+	fn launch_open_exe_if_configured(open_exe: Option<&Path>) {
 		let Some(open_exe) = open_exe else {
 			return;
 		};
-		match spawn_open_process(open_exe, |child| open_job.assign(child)) {
+		match std::process::Command::new(open_exe).spawn() {
 			Ok(_) => {}
 			Err(error) => {
 				eprintln!("failed to launch tray target: {error}");
 			}
-		}
-	}
-
-	fn spawn_open_process(open_exe: &Path, setup_child: impl FnOnce(&Child) -> anyhow::Result<()>) -> anyhow::Result<u32> {
-		let mut child = std::process::Command::new(open_exe).spawn()?;
-		if let Err(error) = setup_child(&child) {
-			let _ = child.kill();
-			let _ = child.wait();
-			return Err(error);
-		}
-		Ok(child.id())
-	}
-
-	struct OpenProcessJob {
-		handle: HANDLE,
-	}
-
-	impl OpenProcessJob {
-		fn new() -> anyhow::Result<Self> {
-			let handle = unsafe { CreateJobObjectW(None, None)? };
-			let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-			info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-			unsafe {
-				SetInformationJobObject(
-					handle,
-					JobObjectExtendedLimitInformation,
-					&mut info as *mut _ as *const _,
-					std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-				)?;
-			}
-			Ok(Self { handle })
-		}
-
-		fn assign(&self, child: &Child) -> anyhow::Result<()> {
-			let process = HANDLE(child.as_raw_handle());
-			unsafe { AssignProcessToJobObject(self.handle, process)? };
-			Ok(())
-		}
-	}
-
-	impl Drop for OpenProcessJob {
-		fn drop(&mut self) {
-			let _ = unsafe { CloseHandle(self.handle) };
 		}
 	}
 

@@ -1,7 +1,7 @@
 [package]
 rust-version = "1.100"
 name = "un-motion-capturer"
-description = "UN Motion Capturer プロセス: MediaPipe Native / iFacialMocap 等の入力ソースを UNMotionFrame v1.1 (Zenoh) と VMC で配信する"
+description = "UN Motion Capturer プロセス: カメラ / iFacialMocap 等の入力ソースを UNMotionFrame v1.1 (Zenoh) と VMC で配信する"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -11,6 +11,10 @@ repository.workspace = true
 [[bin]]
 name = "un-motion-capturer"
 path = "src/main.rs"
+
+[features]
+# カメラの画像をファイルに書く診断。配布版では必ず切る。
+diagnostic-images = ["un-motion-core/diagnostic-images"]
 
 [dependencies]
 anyhow.workspace = true

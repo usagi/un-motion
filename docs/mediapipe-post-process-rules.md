@@ -1,12 +1,19 @@
 # MediaPipe Post-process ルール一覧
 
-UNMotion の MediaPipe post-process は、MediaPipe の raw landmark、world landmark、face matrix、blendshape を `MotionSignal` に変換する段で複数の補正を行う。pose fixture や live capture との比較では、フィルタとは別にこの層の影響を切り分ける必要がある。
+UNMotion の MediaPipe post-process は、MediaPipe の raw landmark、world landmark、blendshape を `MotionSignal` に変換する段で複数の補正を行う。pose fixture や live capture との比較では、フィルタとは別にこの層の影響を切り分ける必要がある。
 
 対象コード:
 
 - `crates/un-motion-engine-mediapipe-post-process/src/lib.rs`
-- `apps/un-motion-supervisor/src-tauri/src/lib.rs`
 - `crates/un-motion-output-vmc/src/lib.rs`
+
+## カメラの取得速度と推定回数
+
+Webcam (DirectShow) のライブ推定回数をプロファイルごとに指定できる。カメラの設定と出力 FPS は独立している。未指定は従来どおり制限なし。設定済みの個体は再起動後に反映される。
+
+- 例として、90 fps で取得するカメラで動きを重視する場合は 60 fps、負荷を抑えたい場合は 45 fps から試す。取得速度を超える推定は行わない。推定器の処理が追いつかない場合は指定値より少なくなる。
+- TOML では既存の [runtimeSelection] 内で `mediaPipeInferenceFps = 45` とする。項目を除くと制限を解除する。ファイル入力・マイクや他の受信エンジンには適用しない。
+- ライブ推定結果の回収、カメラ入力の計測と時間方向のノイズ低減は継続する。推定対象外の画像はキューに追加しない。推定した画像の時刻と連番を保ち、途絶時間を後から埋め合わせない。
 
 ## 現在の外部 switch
 
@@ -16,7 +23,7 @@ UNMotion の MediaPipe post-process は、MediaPipe の raw landmark、world lan
 |---|---:|---|
 | `components.post_process.kind = "media-pipe-default"` | on | MediaPipe 出力を UNMotion signal に変換する。 |
 | `components.post_process.kind = "none"` | off | raw diagnostic frame を作る。motion signal は出さないため、VMC 比較用の「信号あり raw」ではない。 |
-| `modifier.head_enabled` | true | head signal 生成、face matrix 由来 head、pose 由来 head の使用。 |
+| `modifier.head_enabled` | true | head signal 生成。 |
 | `modifier.face_enabled` | true | eye/face blendshape signal 生成。 |
 | `modifier.hands_enabled` | false | hand wrist、open/pinch/palm/finger signal 生成。 |
 | `modifier.arms_ik_enabled` | false | Arms。pose arm signal と hand 由来 IK arm signal 生成。UI では `Arms` と表示する。 |
@@ -33,7 +40,7 @@ Post-process 画面では、VMC/Warudo 互換寄せや評価時の切り分け�
 
 ## 解剖学的制約
 
-UI では `MediaPipe Post-process > 解剖学的制約` として表示する。Supervisor の field update path は `runtime_selection.modifier.post_process_rules.anatomical_constraints`、profile TOML の保存キーは `runtimeSelection.modifier.postProcessRules.anatomicalConstraints`。既定値は `true`。
+UI では `MediaPipe Post-process > 解剖学的制約` として表示する。プロファイルでの項目名は `runtime_selection.modifier.post_process_rules.anatomical_constraints`、profile TOML の保存キーは `runtimeSelection.modifier.postProcessRules.anatomicalConstraints`。既定値は `true`。
 
 このスイッチは、MediaPipe が出すランドマークをそのまま Humanoid bone rotation として信用せず、人体として成立しにくい出力を抑える上位スイッチである。現時点では以下を同じ制約群として扱う。
 
@@ -80,42 +87,11 @@ UNMotion の T-wrist-front は、VRM Humanoid の T-pose を「腕は左右、�
 
 ## ルール一覧
 
-### 1. Holistic 出力選択
+### 1. 認識結果の受け取り
 
 所在: `native_mediapipe_output_signals`
 
-入力:
-
-- `native.holistic.pose`
-- `native.holistic.left_hand`
-- `native.holistic.right_hand`
-- `native.holistic.face`
-- fallback として `native.pose`、`native.hands`、`native.face`
-
-処理:
-
-Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優先し、left/right hand を `NativeHands` に詰め直す。無ければ非 holistic の pose/hands/face を使う。
-
-出力:
-
-- 後段すべての入力セットが変わる。
-
-目的:
-
-- MediaPipe holistic path を desktop の主経路として扱うため。
-
-副作用:
-
-- holistic と非 holistic の混在比較が見えにくい。
-- hand assignment は `left_hand`、`right_hand` の slot をそのまま信じる。
-
-現状の ON/OFF:
-
-- `media_pipe_holistic_enabled` は MediaPipe 実行側の選択。post-process 内部では個別に切れない。
-
-設定化候補:
-
-- 低。まず metadata notes にどちらを採用したか出す方が有益。
+`pose`、`hands.left`、`hands.right`、`face` をそのまま使う。左右の手は認識側が決めた割り当てを信じる。
 
 ### 2. pose 由来の head
 
@@ -142,7 +118,7 @@ Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優
 
 目的:
 
-- face matrix が無い、または不安定な時にも head signal を出す。
+- 顔の点が無い、または不安定な時にも head signal を出す。
 
 副作用:
 
@@ -160,41 +136,7 @@ Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優
 
 ### 3. face matrix 由来の head
 
-所在: `push_face_signals`、`normalized_face_rotation`
-
-入力:
-
-- face transform matrix
-- face confidence
-
-処理:
-
-- 3x3 相当の回転行列を正規化。
-- yaw/pitch/roll を取り出し、固定係数で正規化。
-- confidence は `face.confidence.max(0.75)` で最低 0.75 に底上げ。
-
-出力:
-
-- `head.yaw`
-- `head.pitch`
-- `head.roll`
-
-目的:
-
-- face matrix 由来の head 回転を VMC/Warudo の head movement に寄せる。
-
-副作用:
-
-- confidence の底上げで、弱い face 由来 head が強く見える。
-- `head_from_pose` との矛盾を後続 rule が補正するため、実際の由来が見えにくい。
-
-現状の ON/OFF:
-
-- `head_enabled = false` で切れるが、pose head も同時に切れる。
-
-設定化候補:
-
-- 高。`rules.head_from_face_matrix` として切りたい。
+2.0.0 で廃止した。認識の結果に顔の行列は含まれず、1.x でも働いていなかった。
 
 ### 4. head の reconcile
 
@@ -202,7 +144,7 @@ Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優
 
 入力:
 
-- face matrix 由来の `head.*`
+- 顔の点から出した `head.*`
 - pose 由来の `head.*`
 
 処理:
@@ -219,7 +161,7 @@ Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優
 
 目的:
 
-- MediaPipe face matrix の左右符号や飽和を Warudo/VMC で自然に見える向きへ寄せる。
+- 顔の点から出した向きの左右符号や飽和を Warudo/VMC で自然に見える向きへ寄せる。
 
 副作用:
 
@@ -234,6 +176,15 @@ Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優
 
 - 最優先。`rules.head_reconcile`。
 
+### 4a. 頭部の微小な回転の安定化
+
+Web カメラを目の高さで正面に置き、顔を中央に合わせる。左右を向いたときの頬と、上下を見たときの頭頂・あごに余白を残す。手も使う場合は両手を頬の横に上げ、左右の手首まで映るか確認する。設定画面の Webcam (DirectShow) で「顔や手が見切れるときのカメラの置き方」を展開できる。
+
+- 対象は `face_landmarks` と `pose_world` の有効な Head 回転。`anatomical_constraints` と `limit_rotation_jumps` が両方有効な場合に適用する。
+- 直前の出力との回転差が 4° 未満なら、取得間隔と回転差から補間率を決める。静止付近では時定数 85 ms 相当、4° 以上ではそのまま通す。微小な意図的な動きにも遅れが出る場合がある。
+- フレームを待ち合わせない。無効な観測、対象外の入力、時刻の停止・逆行、160 ms 以上の間隔で履歴を切る。追跡の復帰と入力源の切替には従来の履歴を使う。
+- Body の Head と Face の head に同じ回転を出力する。較正値、表情、個別の head.* 信号には反映しない。後段のスムージングは別途作用する。
+
 ### 5. eye / face signal
 
 所在: `push_face_signals`
@@ -245,8 +196,8 @@ Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優
 
 処理:
 
-- `eyeLookOutLeft` などの blendshape 差分から `eye.*.yaw/pitch` を作る。
-- face landmark はあるが eye blendshape が無い場合、eye を 0.0 として出す。
+- `eyeLookOutLeft` などの blendshape 差分から `eye.*.yaw/pitch` を作る。`confidence` は顔の確からしさ。
+- face landmark はあるが 表情の値が無い場合、eye を 0.0 として出し、`Inferred`（推定）と印を付ける。顔が無く、体の点から正面へ戻す時も同じ。
 - `_neutral` 以外の blendshape を `face.{name}` として出す。
 
 出力:
@@ -264,7 +215,7 @@ Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優
 
 副作用:
 
-- neutral eye fallback は「不明」と「正面」を区別しない。
+- 正面を見ている値と、見えないので正面へ戻した値は、どちらも 0.0。違いは `state` で見分ける（`Valid` と `Inferred`）。
 - face blendshape confidence は現在ほぼ 1.0 として出る。
 
 現状の ON/OFF:
@@ -384,7 +335,10 @@ Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優
 - world 使用時は y/z を反転。
 - normalized 使用時は x を `x - 0.5`、y を `0.5 - y`、z を `-z`。
 - shoulder/elbow/wrist position、elbow bend、upper/lower 2D angle を出す。
-- confidence は shoulder/elbow/wrist の平均。
+- shoulder/elbow/wrist が画角内にあることを確認し、各点の visibility × presence の最小値を信頼度にする。設定の信頼度下限を満たさない場合は棄却する。
+- 上腕と前腕の短い方を長い方で割った比率を r とし、信頼度に 0.55 + 0.45 × r を掛ける。結果が 0.55 未満なら pose からの腕出力を採用しない。
+- 直前に同じ側の pose を採用し、取得時刻が進んでいて間隔が 150 ms 以内の場合のみ、world 座標の長さによる減点を緩める。r が 0.5 以下なら従来どおり、0.75 以上なら減点なし、その間は線形補間。初回・途絶後・時刻の巻き戻り・正規化座標では緩和しない。
+- 手の消失時に手首が急に飛んだ場合の棄却と、途絶後の弱い検出への再確認は左右独立。hand IK で補えたフレームも pose の追従継続には数えない。
 
 出力:
 
@@ -527,6 +481,8 @@ Holistic 側に pose/hand/face のいずれかがあれば holistic 出力を優
 
 - arm pose signal が既にそろっている側は何もしない。
 - arm pose が無い時、hand wrist から肩を固定値で置き、2 bone IK で elbow を推定。
+- 連続した有効フレームで pose と hand IK が切り替わるとき、切り替わった側の上腕・前腕・手首の回転制限を一時的に強める。指の関節や反対の腕は対象外。切替前の最終取得時刻を起点に 80 ms で通常の制限に戻し、各取得区間の中央時刻で係数（0.25〜1）を評価する。小さな回転はそのまま通し、出力フレームを待ち合わせない。
+- anatomical_constraints、limit_rotation_jumps、ease_recovery がすべて有効な時のみ適用。入力喪失時は切替状態を破棄し、既存の途絶処理に従う。取得間隔が 80 ms 以上 160 ms 未満のときは、直前の間隔も同じ範囲の場合に限り、切替フレームに中央時刻の係数を適用する（例：100 ms なら 0.625）。単発の遅延、160 ms 以上の間隔、時刻の停止・逆行では切替状態を引き継がない。
 - 上腕長 0.48、前腕長 0.46 の固定値。
 - preferred elbow plane は通常 `y=-0.55,z=-0.3`。
 
@@ -687,7 +643,6 @@ Modifier 後の同じ frame を `crates/un-motion-output-vmc/src/lib.rs` が VMC
 ```toml
 [desktop.runtime_selection.modifier.postProcessRules]
 headFromPose = true
-headFromFaceMatrix = true
 headReconcile = true
 neutralEyeFallback = true
 handCameraTarget = true

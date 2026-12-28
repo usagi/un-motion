@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,9 @@ pub enum PixelFormat {
 	Yuyv,
 	Encoded,
 }
+
+/// 合図を載せる、動きの添え物の名前。値は `{"name":"heart","count":3,"held":true}`。
+pub const SIGN: (&str, &str) = ("network.usagi.unmotion", "sign");
 
 pub const MAX_IMAGE_FRAME_DIMENSION: u32 = 16_384;
 pub const MAX_IMAGE_FRAME_PIXELS: usize = 32 * 1024 * 1024;
@@ -225,6 +229,28 @@ pub trait FrameProcessor<I, O> {
 
 pub trait OutputSink<T> {
 	fn send(&mut self, frame: &T) -> anyhow::Result<()>;
+}
+
+/// カメラの写り方で、使う人が直せる事。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraNotice {
+	/// 暗いか、暗さを補ってざらついている。
+	Dark,
+	/// 頼んだ速さで画像が届かない。
+	Slow,
+	/// 動く手がぶれる。
+	Blurred,
+	/// 手がたびたび画面の端で切れる。
+	HandsLeave,
+}
+
+impl CameraNotice {
+	pub const ALL: [Self; 4] = [Self::Dark, Self::Slow, Self::Blurred, Self::HandsLeave];
+
+	pub fn bit(self) -> u32 {
+		1 << self as u32
+	}
 }
 
 #[cfg(test)]

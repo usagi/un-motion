@@ -35,14 +35,10 @@ native/mediapipe/*.lib
 # Node / frontend build output
 node_modules/
 **/node_modules/
-apps/un-motion-supervisor/public/sounds/
 dist/
 **/dist/
 build/
 **/build/
-# Tauri generated permission manifests / schemas
-apps/*/src-tauri/gen/
-.svelte-kit/
 .vite/
 **/.vite/
 coverage/
@@ -57,3 +53,6 @@ pnpm-debug.log*
 # OS junk
 .DS_Store
 Thumbs.db
+
+# Legacy local theme copies from pre-MIT builds
+/apps/un-motion/.private/

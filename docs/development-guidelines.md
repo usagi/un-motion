@@ -51,8 +51,7 @@ push 前に以下を実行する:
 cargo xtask verify
 ```
 
-`xtask verify` は frontend build -> Rust format check -> Rust workspace tests を直列実行する。
-frontend build と Rust/Tauri 系コマンドを手で並列実行しない。
+`xtask verify` は、書式の検査とワークスペース全体の試験を順に実行する。
 
 ## リポジトリ内補助コマンド
 
@@ -61,6 +60,16 @@ frontend build と Rust/Tauri 系コマンドを手で並列実行しない。
 - 標準導線は `cargo xtask <command>` とする。
 - PowerShell は公式導線に追加しない。
 - Node.js script は解析や比較処理の実体として残してよいが、複数 step の orchestration は `xtask` に寄せる。
+
+## カメラの画像を保存する診断
+
+入力画像をファイルに書く機能（`POST /api/runtime/analysis-extras` と環境変数 `UN_MOTION_DIRECTSHOW_DUMP_FRAME_DIR`）は、Cargo の feature `diagnostic-images` を付けた時だけ入る。
+
+```sh
+cargo build --release --target-dir target/review -p un-motion-capturer --features diagnostic-images
+```
+
+配布版には入れない。`make-unpm-package` は、実行ファイルにこの入口が残っていれば失敗する。
 
 ## アーキテクチャ境界
 

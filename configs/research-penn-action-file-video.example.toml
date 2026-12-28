@@ -1,8 +1,6 @@
 [desktop.runtime_selection]
 device = ""
 engine = "mediapipe-native"
-mediaPipeRunningMode = "video"
-mediaPipeHolisticEnabled = true
 fps = 30
 resolution = "640x480"
 zenohEnabled = false
@@ -33,7 +31,6 @@ smoothingPreset = "adaptive"
 
 [desktop.runtime_selection.modifier.postProcessRules]
 headFromPose = true
-headFromFaceMatrix = true
 headReconcile = true
 neutralEyeFallback = true
 handCameraTarget = true
