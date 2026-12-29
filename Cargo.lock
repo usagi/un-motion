@@ -5311,7 +5311,7 @@ dependencies = [
 
 [[package]]
 name = "un-motion"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -5340,7 +5340,7 @@ dependencies = [
 
 [[package]]
 name = "un-motion-capturer"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5555,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "un-motion-profile-schema"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -6781,7 +6781,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "flate2",

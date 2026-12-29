@@ -26,7 +26,7 @@ default-members = ["apps/un-motion"]
 resolver = "3"
 
 [workspace.package]
-version = "2.0.0-beta.1"
+version = "2.0.0"
 edition = "2024"
 authors = ["usagi / USAGI.NETWORK"]
 license = "MIT"

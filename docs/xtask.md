@@ -125,10 +125,10 @@ cargo xtask unmf stability --key un-motion/frame --duration-ms 5000 --output tar
 配布する ZIP は `make-unpm-package` で作ります。取得や公開は行いません。
 
 ```sh
-cargo xtask make-unpm-package --manager-zip <un-packagemanager-2.10.0-windows-x86_64.zip> --version <version>
+cargo xtask make-unpm-package --manager-zip <un-packagemanager-2.12.1-windows-x86_64.zip> --version <version>
 ```
 
-- 必要な物：公式の UNPM 2.10.0 の Windows 版 ZIP、`extrude-licenses` 2.1.0 以上
+- 必要な物：公式の UNPM 2.12.1 の Windows 版 ZIP、`extrude-licenses` 2.1.0 以上
 - 中身は `unpm-catalog.toml` の一覧と一致しなければ失敗します。画像を変えた時は `sha256` も直します。
 - U.N. Motion の実行ファイルは、Visual C++ の部品を中に含みます。別に入れる必要があれば失敗します。
 - 作った人のフォルダー名が実行ファイルや文書に残っていれば失敗します。
