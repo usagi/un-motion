@@ -143,9 +143,11 @@ fn save_rgb_png(path: &Path, pixels: &[u32], width: usize, height: usize) -> Res
 /// 画面の見本を画像にする。説明書や見た目の確認に使う。
 fn render_screens(out_dir: &Path, shots: &[(&str, Tab, ThemePreference, &str, fn(&mut AppState))]) -> Result<(), String> {
 	let mut fonts = load_font_set()?;
-	let (w, h) = (1360usize, 820usize);
-	let mut buf = vec![0u32; w * h];
+	let mut buf = Vec::new();
 	for (name, tab, theme, locale, set) in shots {
+		let full_input = ["source-waidayo", "source-phone", "source-input"].iter().any(|prefix| name.starts_with(prefix));
+		let (w, h) = (1360usize, if full_input { 1024usize } else { 820usize });
+		buf.resize(w * h, 0u32);
 		let mut state = AppState::preview_sample(*tab, theme.clone(), locale);
 		set(&mut state);
 		ui::render(&mut buf, w, h, 1.0, &mut fonts, &state, false);
@@ -153,6 +155,13 @@ fn render_screens(out_dir: &Path, shots: &[(&str, Tab, ThemePreference, &str, fn
 		println!("Saved {}", out_dir.join(name).display());
 	}
 	Ok(())
+}
+
+fn preview_waidayo(s: &mut AppState) {
+	s.show_sample(0);
+	s.selected_profile = 1;
+	s.apply(state::Action::PickEngine(source::Engine::App));
+	s.profiles[1] = source::Source::from_saved(s.profiles[1].profile().expect("valid VMC sample"));
 }
 
 fn render_preview_screenshots(out_dir: &Path) -> Result<(), String> {
@@ -167,6 +176,7 @@ fn render_preview_screenshots(out_dir: &Path) -> Result<(), String> {
 			("sky-two.png", Tab::Home, Lunar, "ja-JP", |s| s.show_sample(2)),
 			("sky-one-sun-en.png", Tab::Home, Sun, "en-US", |s| s.show_sample(1)),
 			("source-input.png", Tab::Sources, Annular, "ja-JP", |s| s.show_sample(1)),
+			("source-input-en.png", Tab::Sources, Annular, "en-US", |s| s.show_sample(1)),
 			("source-parts.png", Tab::Sources, Annular, "ja-JP", |s| {
 				s.show_sample(1);
 				s.section = Section::Parts;
@@ -191,6 +201,12 @@ fn render_preview_screenshots(out_dir: &Path) -> Result<(), String> {
 				s.section = Section::Targets;
 			}),
 			("source-phone.png", Tab::Sources, Lunar, "ja-JP", |s| {
+				s.show_sample(0);
+				s.selected_profile = 1;
+			}),
+			("source-waidayo.png", Tab::Sources, Lunar, "ja-JP", preview_waidayo),
+			("source-waidayo-en.png", Tab::Sources, Lunar, "en-US", preview_waidayo),
+			("source-phone-en.png", Tab::Sources, Lunar, "en-US", |s| {
 				s.show_sample(0);
 				s.selected_profile = 1;
 			}),

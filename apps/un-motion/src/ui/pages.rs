@@ -3,7 +3,7 @@
 use super::{HEADER_H, Painter, Region};
 use crate::i18n::Msg;
 use crate::knobs::{self, EFFORT, KNOBS, Kind, SECTIONS, SMOOTH, Section};
-use crate::source::{CLIP_REPEAT, ENGINES, Engine, MOD, PIPE, RUN};
+use crate::source::{CLIP_REPEAT, Engine, MOD, PIPE, RUN};
 use crate::state::{Action, Ask, Dot, FieldId, LanView, LogFilter, LogLevel, Pref, SettingToggle, ThemeOption, size_of};
 use crate::theme::{AppKeyColor, ResolvedPalette, ThemeId, ThemePreference};
 use un_motion_record::exchange;
@@ -536,23 +536,33 @@ fn input(pen: &mut Pen<'_, '_>, index: usize) {
 	}
 	pen.fields(&[(s.tr(Msg::FieldName), FieldId::Name)]);
 	pen.head(s.tr(Msg::EngineTitle));
-	let names = [Msg::EngineCamera, Msg::EnginePhone, Msg::EngineApp, Msg::EngineMic, Msg::EngineFile];
-	let items: Vec<_> = ENGINES
-		.iter()
-		.zip(names)
-		.enumerate()
-		.map(|(i, (e, name))| (s.tr(name), Action::PickEngine(i), *e == engine))
-		.collect();
+	let items = [
+		(Engine::Camera, Msg::EngineCamera),
+		(Engine::App, Msg::EngineApp),
+		(Engine::Phone, Msg::EnginePhone),
+		(Engine::Mic, Msg::EngineMic),
+		(Engine::File, Msg::EngineFile),
+	]
+	.map(|(e, name)| (s.tr(name), Action::PickEngine(e), e == engine));
 	pen.choices(&items);
 	match engine {
 		Engine::Camera => camera(pen),
-		Engine::Phone => {
-			pen.para(s.tr(Msg::PhoneHow));
-			pen.fields(&[(s.tr(Msg::FieldVmcAddress), FieldId::PhoneAddress)]);
-		}
-		Engine::App => {
-			pen.para(s.tr(Msg::AppHow));
-			pen.fields(&[(s.tr(Msg::FieldVmcAddress), FieldId::AppAddress)]);
+		Engine::App | Engine::Phone => {
+			let (help, field) = if engine == Engine::App {
+				(Msg::AppHow, FieldId::AppAddress)
+			} else {
+				(Msg::PhoneHow, FieldId::PhoneAddress)
+			};
+			match s.field_value(field).parse::<std::net::SocketAddr>() {
+				Ok(addr) => pen.para(&s.i18n.format(help, &[("port", &addr.port().to_string())])),
+				Err(_) => pen.para(s.tr(Msg::NoteBadAddress)),
+			}
+			pen.fields(&[(s.tr(Msg::FieldVmcAddress), field)]);
+			if p.expression_only() {
+				pen.hint(s.tr(Msg::ExpressionOnlyOn));
+			} else {
+				pen.buttons(&[(s.tr(Msg::ExpressionOnly), Action::ExpressionOnly, false)]);
+			}
 		}
 		Engine::Mic => {
 			pen.para(s.tr(Msg::MicHow));

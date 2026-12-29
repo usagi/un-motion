@@ -154,6 +154,8 @@ pub enum Msg {
 	EngineTitle,
 	EnginePhone,
 	EngineApp,
+	ExpressionOnly,
+	ExpressionOnlyOn,
 	EngineMic,
 	EngineFile,
 	PhoneHow,
@@ -712,8 +714,8 @@ const KEY_SPECS: &[(Msg, &str, &str, &str)] = &[
 	(
 		Msg::HintVmc,
 		"native.sky.hint_vmc",
-		"Check that the other app is sending VMC to this address.",
-		"送信元のアプリで VMC の送信先を確認してください。",
+		"Check the VMC destination. In Waidayo, use Sub Send Motion.",
+		"VMC の送信先を確認してください。Waidayo では Sub Send Motion を使います。",
 	),
 	(
 		Msg::HintMic,
@@ -957,7 +959,9 @@ const KEY_SPECS: &[(Msg, &str, &str, &str)] = &[
 		"iPhone (iFacialMocap)",
 		"iPhone（iFacialMocap）",
 	),
-	(Msg::EngineApp, "native.engine_app", "Another app (VMC)", "ほかのアプリ（VMC）"),
+	(Msg::EngineApp, "native.engine_app", "iPhone (Waidayo) / VMC", "iPhone（Waidayo）/ VMC"),
+	(Msg::ExpressionOnly, "native.expression_only", "Track expressions only", "表情だけ受け取る"),
+	(Msg::ExpressionOnlyOn, "native.expression_only_on", "Expressions only. Change this in Tracked parts.", "表情だけを受け取ります。「追跡する部位」で変更できます。"),
 	(Msg::EngineMic, "native.engine_mic", "Microphone only", "マイクだけ"),
 	(
 		Msg::EngineFile,
@@ -968,8 +972,8 @@ const KEY_SPECS: &[(Msg, &str, &str, &str)] = &[
 	(
 		Msg::PhoneHow,
 		"native.phone_how",
-		"In iFacialMocap on the iPhone, set the destination to this PC and use the port below.",
-		"iPhone の iFacialMocap で送信先をこの PC に設定し、下の受信ポートと同じ番号を指定してください。",
+		"In iFacialMocap, set the destination to this PC’s IP address and port %{port}.",
+		"iFacialMocap で、送信先をこの PC の IP アドレス、ポートを %{port} に設定します。",
 	),
 	(
 		Msg::FieldVmcAddress,
@@ -980,8 +984,8 @@ const KEY_SPECS: &[(Msg, &str, &str, &str)] = &[
 	(
 		Msg::AppHow,
 		"native.app_how",
-		"In the other app, turn on VMC sending and use the port below.",
-		"送信元のアプリで VMC 送信をオンにして、下の受信ポートと同じ番号を指定してください。",
+		"In Waidayo, open Sub Send Motion. Set the destination to this PC’s IP address and port %{port}. Other VMC apps can send here too.",
+		"Waidayo の「Sub Send Motion」で、送信先をこの PC の IP アドレス、ポートを %{port} に設定します。ほかの VMC 対応アプリも使えます。",
 	),
 	(
 		Msg::MicHow,

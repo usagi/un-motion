@@ -20,8 +20,6 @@ pub enum Engine {
 	File,
 }
 
-pub const ENGINES: [Engine; 5] = [Engine::Camera, Engine::Phone, Engine::App, Engine::Mic, Engine::File];
-
 pub struct Source {
 	pub id: String,
 	/// 最後に読んだ、または保存した中身。まだ一度も保存していなければ `None`。
@@ -208,6 +206,29 @@ impl Source {
 			"microphone" => Engine::Mic,
 			_ if self.text(&[PIPE, "input"]).starts_with("file-") => Engine::File,
 			_ => Engine::Camera,
+		}
+	}
+
+	// VMC can carry full-body data. Keep hidden body preferences intact for iFacialMocap.
+	fn body_switches(&self) -> &'static [&'static str] {
+		match self.engine() {
+			Engine::App => &["armsIkEnabled", "handsEnabled", "torsoEnabled", "legsEnabled", "feetEnabled"],
+			_ => &[],
+		}
+	}
+
+	pub fn expression_only(&self) -> bool {
+		let parts = self.uses();
+		parts.face && !parts.head && self.body_switches().iter().all(|key| self.flag(&[RUN, MOD, key]) == Some(false))
+	}
+
+	pub fn select_expression_only(&mut self) {
+		if matches!(self.engine(), Engine::App | Engine::Phone) {
+			self.set(&[RUN, MOD, "headEnabled"], false);
+			self.set(&[RUN, MOD, "faceEnabled"], true);
+			for key in self.body_switches() {
+				self.set(&[RUN, MOD, key], false);
+			}
 		}
 	}
 

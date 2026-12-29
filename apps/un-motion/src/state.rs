@@ -6,7 +6,7 @@ use crate::icons::BrandArt;
 use crate::knobs::{self, KNOBS, Section};
 use crate::sky::{Calibration, Condition, FACE_STEPS, FaceWait, Health, Sky};
 use crate::sound::Sound;
-use crate::source::{self, CLIP_END, CLIP_REPEAT, CLIP_START, ENGINES, Engine, MOD, PIPE, PutAway, RUN, SaveError, Source};
+use crate::source::{self, CLIP_END, CLIP_REPEAT, CLIP_START, Engine, MOD, PIPE, PutAway, RUN, SaveError, Source};
 use crate::theme::{AppKeyColor, ResolvedPalette, Richness, ThemePreference, detect_os_dark_mode};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -220,7 +220,8 @@ pub enum Action {
 	PutBack(usize),
 	Save,
 	Revert,
-	PickEngine(usize),
+	PickEngine(Engine),
+	ExpressionOnly,
 	PickCamera(usize),
 	PickSize(usize),
 	PickRate(usize),
@@ -1868,8 +1869,9 @@ impl AppState {
 					None => {}
 				}
 			}
-			Action::PickEngine(i) => {
-				self.edit(|p| p.set_engine(ENGINES[i]));
+			Action::ExpressionOnly => self.edit(Source::select_expression_only),
+			Action::PickEngine(engine) => {
+				self.edit(|p| p.set_engine(engine));
 				self.want_formats();
 			}
 			Action::PickCamera(i) => {
@@ -2392,7 +2394,7 @@ mod tests {
 		};
 		assert!(!at(&mut s, Health::Stale, 0) && !at(&mut s, Health::Stale, 2));
 		assert!(at(&mut s, Health::Stale, 5) && !at(&mut s, Health::Stuck, 9));
-		assert!(s.trouble().unwrap().contains("固ま"));
+		assert_eq!(s.trouble(), Some(format!("「{}」が応答していません", s.capturers[0].name)));
 		assert!(!at(&mut s, Health::Live, 10) && s.trouble().is_none());
 		assert!(!at(&mut s, Health::Stuck, 11) && at(&mut s, Health::Stuck, 16));
 	}
@@ -2476,6 +2478,37 @@ mod tests {
 		s.apply(Action::PutBack(0));
 		assert_eq!((s.profiles.len(), s.can_put_back().len()), (3, 0));
 		assert_eq!(s.current_profile().unwrap().id, "phone");
+	}
+
+	#[test]
+	fn iphone_routes_preserve_ports_and_expression_selection() {
+		for locale in ["ja-JP", "en-US"] {
+			let mut s = AppState::preview_sample(Tab::Sources, ThemePreference::System, locale);
+			s.show_sample(0);
+			s.selected_profile = 1;
+			assert_eq!(s.field_value(FieldId::PhoneAddress), "0.0.0.0:49983");
+			s.apply(Action::PickEngine(Engine::App));
+			assert_eq!(s.field_value(FieldId::AppAddress), "0.0.0.0:39539");
+			s.profiles[1].set(&[RUN, "vmcReceiveListenAddr"], "127.0.0.1:39540");
+			s.apply(Action::ExpressionOnly);
+			let saved = s.profiles[1].profile().unwrap();
+			s.profiles[1] = Source::from_saved(saved);
+			assert_eq!(s.profiles[1].engine(), Engine::App);
+			assert!(s.profiles[1].expression_only());
+			for key in ["torsoEnabled", "legsEnabled", "feetEnabled"] {
+				assert_eq!(s.profiles[1].flag(&[RUN, MOD, key]), Some(false));
+			}
+			let parts = s.profiles[1].uses();
+			assert!(parts.face && !parts.head && !parts.hands && !parts.arms);
+			s.apply(Action::PickEngine(Engine::Phone));
+			assert_eq!(s.profiles[1].text(&[RUN, "engine"]), "ifacialmocap");
+			assert_eq!(s.field_value(FieldId::PhoneAddress), "0.0.0.0:49983");
+			s.apply(Action::PickEngine(Engine::App));
+			assert_eq!(s.profiles[1].text(&[RUN, "engine"]), "vmc");
+			assert_eq!(s.field_value(FieldId::AppAddress), "127.0.0.1:39540");
+			let hint = s.i18n.format(Msg::AppHow, &[("port", "39540")]);
+			assert!(hint.contains("Sub Send Motion") && hint.contains("39540"));
+		}
 	}
 
 	#[test]
