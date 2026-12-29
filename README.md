@@ -1,26 +1,46 @@
-<p align="center">
-  <img src="assets/brand/un-motion-artwork-supervisor.png" width="160" alt="U.N. Motion">
-</p>
-
 # U.N. Motion
 
-Webカメラで、アバターに自分の表情と動きを。U.N. Motion は顔・手・全身の動きを捉え、U.N. Avatar や VMC 対応アプリへリアルタイムに送るモーションキャプチャアプリです。
+**手を振ると、画面のうさぎも手を振る。**<br>
+Wave at your webcam. Watch the rabbit wave back.
 
-マイクだけで口を動かしたり、カメラ・VMC・iFacialMocap の動きに口形を加えたりできます。[マイクで口形を送る](docs/operation-guide.md#マイクで口形を送る)
+配信に映すのはアバターだけ。カメラの映像を見せずに、顔や手の動きがどこまで届いているか、うさぎの星座で確かめられます。
 
-[公式サイト](https://usagi.github.io/un-motion/) · [Windows版をダウンロード](https://github.com/usagi/un-motion/releases/latest) · [取扱説明書 (日本語)](docs/manual.ja.md) · [Manual (English)](docs/manual.en.md)
+[UNPM で入れる](https://github.com/usagi/un-packagemanager/releases/latest) · [Windows x64 ZIP](https://github.com/usagi/un-motion/releases/latest) · [取扱説明書](docs/manual.ja.md) · [English manual](docs/manual.en.md) · [公式サイト](https://usagi.github.io/un-motion/)
 
-![とらえた動きが、うさぎ座になる](docs/images/manual-home.png)
+![青は机のカメラで頭と両手、桃色は iPhone で表情を追う例](docs/images/manual-home.png)
 
-## はじめかた
+*青は机のカメラで頭と両手、桃色は iPhone で表情を追う例（入力の再生例です）。*
 
-1. ZIPをすべて展開し、`un-motion.exe` を開きます。
-2. 金のボタンを押します。カメラは「カメラ・入力」で選べます。
-3. 同じPCの U.N. Avatar には、そのままで動きが届きます。
+**Webカメラひとつで、表情も手も。** 机のカメラに頭と両手を任せて、表情は iPhone で捉えることもできます。
 
-**カメラの映像は、画面にも送り先にも出ません。** 見えるのは、とらえた動きで描いたうさぎだけです。
+- **Waidayo** は「iPhone（Waidayo）/ VMC」を選び、Waidayo の **Sub Send Motion** で送ります。
+- **iFacialMocap** は「iPhone（iFacialMocap）」を選びます。
 
-顔は別のアプリから、体と手はWebカメラから。複数の入力を同時に使い、部位ごとに受け持ちを分けられます。
+どちらも送信先をこの PC の IP アドレスにし、画面に表示された受信ポートに合わせます。U.N. Motion の iPhone 入力で「表情だけ受け取る」を選び、カメラの「追跡する部位」で「表情」をオフにします。
+
+## カメラひとつで試す
+
+単独版 UNPM で **U.N. Motion** を選ぶか、Windows x64 ZIP をすべて展開して `un-motion.exe` を開きます。
+
+1. 「カメラ・入力」で使うカメラを選びます。
+2. 金色のボタンを押して、片手を振ってみてください。
+3. 同じ PC の U.N. Avatar で、アバターの手も動くことを確認します。
+
+**カメラを使わない日にも。** 「つなぎ方」で「マイクだけ」を選べば、声に合わせて口を動かせます。顔は iPhone、腕はカメラ、口はマイクと分けることもできます。[入力を組み合わせる](docs/operation-guide.md)
+
+**旧版からの更新**　旧 UNMF/Z と UNLink は直接通信できません。連携する場合は、送る側と受け取る側を一緒に更新してください。 [変更点と移行手順](docs/releases/2.0.0.md)
+
+## 配信用 PC を分けているなら
+
+「送り先」で「別の PC にも送る」をオンにし、受け取る U.N. Avatar と合言葉を合わせます。VMC 対応アプリにも動きを送れます。
+
+### Quick start · Windows x64
+
+Install **U.N. Motion** with [UNPM](https://github.com/usagi/un-packagemanager/releases/latest) or extract the ZIP and open `un-motion.exe`. Choose your webcam, press the gold button and wave. Check the motion in U.N. Avatar on the same PC. Only motion data is sent. For lip sync alone, choose the microphone-only input.
+
+**One webcam can track both your face and hands.** You can also use an iPhone for expressions while your webcam tracks your head and hands. For **Waidayo**, choose **iPhone (Waidayo) / VMC** and enable **Sub Send Motion** in Waidayo. For **iFacialMocap**, choose **iPhone (iFacialMocap)**. Send to this PC’s IP address and match the port shown. Choose **Track expressions only** for the iPhone input and turn off **Expression** under **Tracked parts** for the webcam.
+
+Update both ends of a legacy UNMF/Z connection to UNLink.
 
 [カメラの選び方](docs/operation-guide.md#カメラについて) · [更新と復元](docs/update-and-recovery.md) · [開発者向け](docs/development-guidelines.md)
 

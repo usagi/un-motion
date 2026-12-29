@@ -4,6 +4,13 @@
 
 1.4 までの設定は、そのまま読み込みます。以前の「プロファイル」は「入力」、「Capturer」は「動いている入力」です。
 
+## iPhone から表情を受け取る
+
+- **Waidayo** は「iPhone（Waidayo）/ VMC」を選び、Waidayo の **Sub Send Motion** で送ります。
+- **iFacialMocap** は「iPhone（iFacialMocap）」を選びます。
+
+どちらも送信先にこの PC の IP アドレスを指定し、ポート番号を U.N. Motion の受信ポートに合わせます。Waidayo で動きが届かないときは、**Send Motion** と **Sub Send Motion** のどちらを設定したか確認してください。U.N. Motion が受け取るのは **Sub Send Motion** の VMC データです。
+
 ## カメラの映像の扱い
 
 カメラの映像は、画面・ファイル・記録・送り先のどこにも出しません。推定に使ったら捨てます。

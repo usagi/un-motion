@@ -8,8 +8,8 @@ ja = "顔・頭部・腕・マイク口形を低遅延で捉えてアバター�
 en = "Low-latency face, head, arm, and mic lip-sync motion capture for VTuber avatars."
 
 [description]
-ja = "Webカメラ・iPhone（iFacialMocap）・VMC・マイク入力に対応し、MediaPipe のモデルによる姿勢・表情推定や音声口形推定を行います。UNLink（UNMF 2）・VMC/UDP・VRChat OSC へ同時出力でき、U.N. Avatar や U.N. Connect と連携します。UNUIT ネイティブ UI・日英切替・UNArtDesign テーマ（金環蝕 / 白夜 / 月蝕）に対応しています。"
-en = "Capture face, head, arms, and microphone lip-sync from webcams, iFacialMocap, VMC, or audio inputs using MediaPipe models. Stream simultaneously over UNLink (UNMF 2), VMC/UDP, and VRChat OSC to U.N. Avatar and U.N. Connect. Features a native UNUIT interface, bilingual UI, and UNArtDesign themes (Annular Eclipse / Midnight Sun / Lunar Eclipse)."
+ja = "Webカメラ・iPhone（Waidayo の Sub Send Motion・iFacialMocap）・VMC・マイク入力に対応し、MediaPipe のモデルによる姿勢・表情推定や音声口形推定を行います。UNLink（UNMF 2）・VMC/UDP・VRChat OSC へ同時出力でき、U.N. Avatar や U.N. Connect と連携します。UNUIT ネイティブ UI・日英切替・UNArtDesign テーマ（金環蝕 / 白夜 / 月蝕）に対応しています。"
+en = "Capture face, head, arms, and microphone lip-sync from webcams, iPhone apps (Waidayo via Sub Send Motion or iFacialMocap), VMC, or audio inputs using MediaPipe models. Stream simultaneously over UNLink (UNMF 2), VMC/UDP, and VRChat OSC to U.N. Avatar and U.N. Connect. Features a native UNUIT interface, bilingual UI, and UNArtDesign themes (Annular Eclipse / Midnight Sun / Lunar Eclipse)."
 
 [platform.windows-x86_64]
 package-schema = 2
@@ -39,7 +39,7 @@ alt = { ja = "U.N. Motion アイコン", en = "U.N. Motion icon" }
 [[media]]
 role = "screenshot"
 path = "docs/images/manual-home.png"
-sha256 = "b0f84c3fb3f9e6fa5ee79062e96e66d9bce390e98ff8d29ddb6e72026fb3c65c"
+sha256 = "19c3795798a852fcab5c10c51504a2557863b0efdf66b23ef3fd49fc3c691da3"
 credit = "Copyright (c) USAGI.NETWORK / U.N. Motion Contributors"
 license = "U.N. Motion permits UNPM to retrieve, cache and display scaled copies and the official USAGI.NETWORK website to reproduce and scale this image."
 usage = ["unpm-cache-display-resize", "official-web-republish-resize"]

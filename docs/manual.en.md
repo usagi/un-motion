@@ -8,7 +8,7 @@
 2. **Start**: Press the gold button. To change the camera, use **Cameras & inputs → Connection**.
 3. **Receive it in U.N. Avatar**: On the same PC, the motion arrives without any setup.
 
-**Trying the beta** — Close the current app, back up your settings and install the beta in a separate folder. To go back, close the beta and use the previous version with the settings you backed up.
+**Before updating** — Close the app and back up your settings. To go back, restore the previous version and its matching settings.
 
 **Your camera picture never appears here, and is never sent.** All you see is a rabbit drawn from the tracked motion.
 
@@ -20,7 +20,7 @@
 
 Your motion becomes the rabbit in the sky. When a camera, an iPhone, and a microphone run together, colors show where each part comes from.
 
-![Live motion](images/manual-home.png)
+![Live motion](images/manual-home-en.png)
 
 Use **Match posture** once and the motion settles. Raise both hands to the dotted pose and wait.
 
@@ -28,7 +28,7 @@ Use **Match posture** once and the motion settles. Raise both hands to the dotte
 
 Choose on the left, change on the right. Changes to a running input take effect right away. Press **Save** to keep them, or **Undo changes** to go back.
 
-![Cameras & inputs](images/manual-sources.png)
+![Cameras & inputs](images/manual-sources-en.png)
 
 ## FAQ
 
@@ -39,7 +39,11 @@ In **Cameras & inputs → Connection**, check that the connected camera is chose
 On **Live motion**, check that the target says **Sending**. Then check that **Name of the motion** in **Cameras & inputs → Targets** matches the one in U.N. Avatar.
 
 ### Q3. Can the iPhone handle my face and the camera my hands?
-Make two inputs and split the work under **Tracked parts**. Turn off "Expression" for the camera and "Head" for the iPhone, and they become one rabbit. From then on, the gold button starts both together.
+1. Turn off **Expression** under **Tracked parts** for your webcam.
+2. Add an input. Under **Connection**, choose **iPhone (Waidayo) / VMC** or **iPhone (iFacialMocap)**.
+3. On your iPhone, send to this PC’s IP address and match the port shown. In Waidayo, use **Sub Send Motion**. In U.N. Motion, choose **Track expressions only**, save and start both inputs.
+
+[Waidayo](images/source-waidayo-en.png) · [iFacialMocap](images/source-phone-en.png)
 
 <details>
 <summary>Details (inputs, tuning, controls, files, updates)</summary>
@@ -51,8 +55,8 @@ Make two inputs and split the work under **Tracked parts**. Turn off "Expression
 | Input | How to use it |
 | --- | --- |
 | Camera | 640 × 480 at 60 frames per second or more works best. Use a bright room and keep your palms in view. |
-| iPhone | Set the iFacialMocap destination to this PC and match the port (49983 by default). |
-| Another app | Receives VMC (port 39539 by default). |
+| iPhone (Waidayo) / VMC | In **Waidayo** on your iPhone, set **Sub Send Motion** to this PC’s IP address and match the receiving port (default 39539). Other VMC senders also use this input. |
+| iPhone (iFacialMocap) | In **iFacialMocap**, enter this PC’s IP address and match the receiving port (default 49983). |
 | Microphone only | Moves only the mouth, from your voice. Your voice is not recorded or sent. |
 | Video, picture or motion | Videos need FFmpeg. Choose it in **Settings → Tools**. For motion files, see "Using motion from other apps" below. |
 
