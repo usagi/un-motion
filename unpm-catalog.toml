@@ -1,7 +1,7 @@
 schema = 1
 id = "un-motion"
 name = "U.N. Motion"
-homepage = "https://usagi.github.io/un-motion/"
+homepage = "https://usagi.network/software/un-motion/"
 
 [summary]
 ja = "顔・頭部・腕・マイク口形を低遅延で捉えてアバターへ届けるモーションキャプチャー"
